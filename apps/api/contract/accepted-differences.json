@@ -1,5 +1,15 @@
 [
   {
+    "difference": "components > schemas > MonitoringClaimResponse > properties > management_token > writeOnly > deleted",
+    "value": true,
+    "reason": "The claim response returns the management token, so the produced document must not mark it writeOnly. A writeOnly property is only reachable from the request side, and oasdiff reported it as such (#205). The Phoenix baseline keeps the flag."
+  },
+  {
+    "difference": "components > schemas > MonitoringVerifyResponse > properties > webhook_secret > writeOnly > deleted",
+    "value": true,
+    "reason": "The verify response returns the webhook secret. Same reason as management_token above (#205)."
+  },
+  {
     "difference": "paths > added",
     "value": ["/api/v1/scans/{id}/cancel", "/api/v2/scans/{domain}/report"],
     "reason": "New endpoints. The Phoenix application had no cancel endpoint: only the LiveView that started a scan could cancel it. The report endpoint of contract 4.0 serves the scans of methodology 2027-01; the v1 endpoint keeps its shape."

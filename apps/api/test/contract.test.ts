@@ -125,6 +125,13 @@ describe("contractDocument", () => {
     ]);
   });
 
+  it("marks no property writeOnly, so a generated client can read every field the API returns", () => {
+    // A writeOnly property is only reachable from the request side, so a
+    // generated client drops it from its response types. management_token and
+    // webhook_secret are returned by the monitoring handlers (#205).
+    expect(JSON.stringify(document)).not.toContain('"writeOnly"');
+  });
+
   it("has each path of the contract and the cancel endpoint, and no health check", () => {
     expect(Record.keys(paths)).toHaveLength(35);
     expect(paths).toHaveProperty(["/api/v1/scans/{id}/cancel"]);

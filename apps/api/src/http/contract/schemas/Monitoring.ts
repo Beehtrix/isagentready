@@ -29,7 +29,7 @@ export const MonitoringSite = open(
 export const MonitoringClaimResponse = open(
   Schema.Struct({
     site: MonitoringSite,
-    management_token: Schema.String.annotate({ writeOnly: true }),
+    management_token: Schema.String,
     proof_url: Schema.String.annotate({ format: "uri" }),
     challenge: Schema.String,
   }),
@@ -258,6 +258,6 @@ export const MonitoringChannelInput = open(
 export const MonitoringChannelResponse = open(
   Schema.Struct({
     channel: MonitoringChannel,
-    webhook_secret: Schema.optionalKey(Schema.String.annotate({ writeOnly: true })),
+    webhook_secret: Schema.optionalKey(Schema.String),
   }),
 ).annotate({ identifier: "MonitoringChannelResponse" });
