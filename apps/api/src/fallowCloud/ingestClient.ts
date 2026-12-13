@@ -12,7 +12,6 @@
 import type { CoveragePayload, FunctionCoverage } from "@fallow-cli/beacon";
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -20,7 +19,6 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import type * as HttpClientResponse from "effect/http/HttpClientResponse";
-import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
@@ -33,8 +31,13 @@ export type IngestSettings = {
   readonly projectId: string;
 };
 
-/** The coverage counters of one commit that the API Worker did not send yet. */
+/**
+ * The coverage counters of one commit that the API Worker did not send yet. A sender gives a
+ * delta the same `deltaId` each time it sends it again, so the receiver can drop a copy. The
+ * ingest request uses the id as `payloadId`.
+ */
 export type CoverageDelta = {
+  readonly deltaId: string;
   readonly commitSha: string;
   readonly functions: ReadonlyArray<FunctionCoverage>;
 };
@@ -51,7 +54,7 @@ const RETRY_AFTER_SECONDS = /^\d+(?:\.\d+)?$/;
 const NEGATIVE_NUMBER = /^-\d/;
 
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-const sendLayer = Layer.merge(FetchHttpClient.layer, SecureRandom.layerWebCrypto);
+const sendLayer = FetchHttpClient.layer;
 
 /**
  * Modules under `apps/api/src/` that execute only inside the main Worker `fetch` isolate.
@@ -203,7 +206,7 @@ const errorOutcome = (
   }
   if (status >= 400 && status < 500 && status !== 408) {
     // Drop permanently rejected payloads (such as 413 oversized) so later deltas can send.
-    return { _tag: "Committed", minIntervalMs };
+    return { _tag: "Committed", minIntervalMs, delivered: false };
   }
   return { _tag: "Retry", retryAtMs: null, minIntervalMs };
 };
@@ -218,7 +221,7 @@ const outcomeOf = (
   }
   const minIntervalMs = parsePositiveIntHeader(response, "x-ingest-min-flush-interval-ms");
   return response.status >= 200 && response.status < 300
-    ? { _tag: "Committed", minIntervalMs }
+    ? { _tag: "Committed", minIntervalMs, delivered: true }
     : errorOutcome(response, nowMs, minIntervalMs);
 };
 
@@ -292,26 +295,24 @@ export const makeIngestClient = (
   const send = (deltas: ReadonlyArray<CoverageDelta>): Effect.Effect<SendOutcome> =>
     Effect.gen(function* () {
       const startedAtMs = yield* Clock.currentTimeMillis;
-      const random = yield* SecureRandom.SecureRandom;
-      const batch = yield* Effect.forEach(deltas, (delta) =>
-        Effect.map(random.uuidV4(), (payloadId) =>
-          untrackNonFetchCode({
-            payloadId,
-            projectId: settings.projectId,
-            environment: "production",
-            runtimeSurface: "api-worker",
-            commitSha: delta.commitSha,
-            timestamp: DateTime.formatIso(DateTime.makeUnsafe(startedAtMs)),
-            functions: [...delta.functions],
-            coverageSource: "istanbul",
-            coverageOrigin: "production",
-          }),
-        ),
+      // A delta that goes out again keeps its id, so Fallow Cloud can drop the copy.
+      const batch = Arr.map(deltas, (delta) =>
+        untrackNonFetchCode({
+          payloadId: delta.deltaId,
+          projectId: settings.projectId,
+          environment: "production",
+          runtimeSurface: "api-worker",
+          commitSha: delta.commitSha,
+          timestamp: DateTime.formatIso(DateTime.makeUnsafe(startedAtMs)),
+          functions: [...delta.functions],
+          coverageSource: "istanbul",
+          coverageOrigin: "production",
+        }),
       );
       const encoded = yield* encodeJson({ v: PAYLOAD_SCHEMA_VERSION, batch }).pipe(Effect.option);
       if (Option.isNone(encoded)) {
         // A delta that cannot encode never will. Drop it so later deltas can send.
-        const dropped: SendOutcome = { _tag: "Committed", minIntervalMs: null };
+        const dropped: SendOutcome = { _tag: "Committed", minIntervalMs: null, delivered: false };
         return dropped;
       }
       const plain = encoded.value;

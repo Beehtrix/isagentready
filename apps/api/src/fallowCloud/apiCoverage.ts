@@ -18,6 +18,7 @@ import type { FunctionCoverage } from "@fallow-cli/beacon";
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
@@ -306,6 +307,9 @@ const diffIstanbul = (
   return { snapshot, pendingZeros, functions };
 };
 
+/** A delta and the id that each delivery of it carries. */
+type UnconfirmedDelta = { readonly id: string; readonly delta: DeltaSnapshot };
+
 /** Registers a background flush promise with workerd's `ctx.waitUntil`. */
 type ScheduleBackground = (promise: Promise<unknown>) => void;
 
@@ -355,6 +359,12 @@ export const makeApiCoverage = (
   let activeFiber: Fiber.Fiber<void> | null = null;
   let acknowledgedHits = new Map<string, number>();
   const acknowledgedZeros = new Set<string>();
+  /**
+   * The delta of the last delivery without a confirmation. The next delivery sends it again with
+   * the same id, so a receiver that took it already drops the copy. Later hits wait for the
+   * delta after it.
+   */
+  let unconfirmed: UnconfirmedDelta | null = null;
 
   const commitDelta = (delta: DeltaSnapshot): void => {
     acknowledgedHits = delta.snapshot;
@@ -363,16 +373,32 @@ export const makeApiCoverage = (
     }
   };
 
-  const deliverDelta = (delta: DeltaSnapshot, deliver: DeliverCoverage): Effect.Effect<void> =>
-    deliver({ commitSha: settings.commitSha, functions: delta.functions }).pipe(
+  const deliverDelta = (pending: UnconfirmedDelta, deliver: DeliverCoverage): Effect.Effect<void> =>
+    deliver({
+      deltaId: pending.id,
+      commitSha: settings.commitSha,
+      functions: pending.delta.functions,
+    }).pipe(
       Effect.flatMap((outcome) =>
         Effect.map(Clock.currentTimeMillis, (nowMs) => {
           if (!pacer.isStopped() && pacer.apply(outcome, nowMs)) {
-            commitDelta(delta);
+            commitDelta(pending.delta);
+            if (unconfirmed === pending) {
+              unconfirmed = null;
+            }
           }
         }),
       ),
     );
+
+  const nextDelta = (rawCoverage: RecordObject): UnconfirmedDelta | null => {
+    const delta = diffIstanbul(
+      acknowledgedHits,
+      acknowledgedZeros,
+      extractIstanbulEntries(rawCoverage),
+    );
+    return delta.functions.length === 0 ? null : { id: SecureRandom.uuidV4Unsafe(), delta };
+  };
 
   const startFlush = (nowMs: number, deliver: DeliverCoverage): Promise<void> | null => {
     const rawCoverage: unknown = Reflect.get(globalThis, "__coverage__");
@@ -385,16 +411,13 @@ export const makeApiCoverage = (
       }
       return null;
     }
-    const delta = diffIstanbul(
-      acknowledgedHits,
-      acknowledgedZeros,
-      extractIstanbulEntries(rawCoverage),
-    );
-    if (delta.functions.length === 0) {
+    const pending = unconfirmed ?? nextDelta(rawCoverage);
+    if (pending === null) {
       return null;
     }
+    unconfirmed = pending;
     pacer.markSent(nowMs);
-    const fiber = Effect.runFork(deliverDelta(delta, deliver));
+    const fiber = Effect.runFork(deliverDelta(pending, deliver));
     activeFiber = fiber;
     const run = Effect.runPromise(Fiber.await(fiber)).then(() => {
       if (activeFiber === fiber) {

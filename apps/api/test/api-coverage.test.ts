@@ -5,6 +5,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Str from "effect/String";
 import { DatabaseSync } from "node:sqlite";
 import { gunzipSync } from "node:zlib";
 import { vi } from "vite-plus/test";
@@ -216,6 +217,13 @@ const onSettings = apiCoverageSettings({
   endpoint: ENDPOINT,
   projectId: FALLOW_PROJECT_ID,
 });
+
+/** The payload ids of one ingest request. */
+const payloadIds = (request: Sent | undefined): ReadonlyArray<string> =>
+  Arr.map(
+    [...Str.matchAll(request?.body ?? "", /"payloadId":"([^"]+)"/g)],
+    (match) => match[1] ?? "",
+  );
 
 /** Sends each delta straight to the ingest endpoint, as the relay does with its merged deltas. */
 const directDelivery = (): DeliverCoverage => {
@@ -458,7 +466,7 @@ describe("makeApiCoverage", () => {
   );
 
   it.live(
-    "keeps the delta on HTTP 429, honors Retry-After, and merges counters into one next send",
+    "keeps the delta on HTTP 429, honors Retry-After, and sends it again with the same payload id",
     () =>
       Effect.ensuring(
         Effect.gen(function* () {
@@ -511,8 +519,8 @@ describe("makeApiCoverage", () => {
           expect(cronDuringBackoff).toEqual([]);
           expect(sent.length).toBe(1);
 
-          // At +45s (Retry-After elapsed), even without a new hit, the next send carries all
-          // merged counters (1 + 2 = 3) in a single payload.
+          // At +45s (Retry-After elapsed), even without a new hit, the next send carries the same
+          // delta with the same payload id, so a receiver that took it already drops the copy.
           vi.advanceTimersByTime(15_000);
           const retryPending: Array<Promise<unknown>> = [];
           coverage.recordRequest((promise) => {
@@ -522,9 +530,21 @@ describe("makeApiCoverage", () => {
           yield* awaitAll(retryPending);
           expect(sent.length).toBe(2);
           expect(yield* observed([sent[1]!])).toEqual([
-            "apps/api/src/http/rateLimitedRoute.ts:counted:called:3",
+            "apps/api/src/http/rateLimitedRoute.ts:counted:called:1",
             "apps/api/src/http/rateLimitedRoute.ts:unused:never_called:0",
           ]);
+          expect(payloadIds(sent[1])).toEqual(payloadIds(sent[0]));
+
+          // The hits during the wait go in the next delta, with a new payload id.
+          const nextPending: Array<Promise<unknown>> = [];
+          coverage.flush((promise) => {
+            nextPending.push(promise);
+          }, deliver);
+          yield* awaitAll(nextPending);
+          expect(yield* observed([sent[2]!])).toEqual([
+            "apps/api/src/http/rateLimitedRoute.ts:counted:called:2",
+          ]);
+          expect(payloadIds(sent[2])).not.toEqual(payloadIds(sent[0]));
           coverage.stop();
         }),
         Effect.sync(() => {
@@ -600,7 +620,7 @@ describe("makeApiCoverage", () => {
           }, deliver);
           expect(beforeBackoff).toEqual([]);
 
-          // Attempt 3 at +3s (plus up to 50% jitter, so +4.5s) succeeds with all 3 merged hits.
+          // Attempt 3 at +3s (plus up to 50% jitter, so +4.5s) succeeds with the first delta.
           vi.advanceTimersByTime(1_501);
           const pending3: Array<Promise<unknown>> = [];
           coverage.recordRequest((promise) => {
@@ -610,8 +630,19 @@ describe("makeApiCoverage", () => {
           yield* awaitAll(pending3);
           expect(sent.length).toBe(3);
           expect(yield* observed([sent[2]!])).toEqual([
-            "apps/api/src/http/dateRetryRoute.ts:counted:called:3",
+            "apps/api/src/http/dateRetryRoute.ts:counted:called:1",
             "apps/api/src/http/dateRetryRoute.ts:unused:never_called:0",
+          ]);
+          expect(payloadIds(sent[2])).toEqual(payloadIds(sent[0]));
+
+          // The two hits during the waits go in the next delta.
+          const pending4: Array<Promise<unknown>> = [];
+          coverage.flush((promise) => {
+            pending4.push(promise);
+          }, deliver);
+          yield* awaitAll(pending4);
+          expect(yield* observed([sent[3]!])).toEqual([
+            "apps/api/src/http/dateRetryRoute.ts:counted:called:2",
           ]);
           coverage.stop();
         }),
@@ -784,7 +815,7 @@ describe("makeApiCoverage with the relay", () => {
         database.prepare(query).all(...bindings),
       );
       let alarmAt: number | null = null;
-      const relay = makeCoverageRelay(
+      const relay = yield* makeCoverageRelay(
         store,
         onSettings === null ? null : makeIngestClient(onSettings),
         {
@@ -796,7 +827,7 @@ describe("makeApiCoverage with the relay", () => {
         },
       );
       const deliver: DeliverCoverage = (delta) =>
-        Effect.as(relay.push(delta), { _tag: "Committed", minIntervalMs: null });
+        Effect.as(relay.push(delta), { _tag: "Committed", minIntervalMs: null, delivered: true });
 
       // Under load, Cloudflare runs many isolates, and each one has its own coverage state.
       const pending: Array<Promise<unknown>> = [];

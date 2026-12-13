@@ -20,7 +20,12 @@ const MAX_BACKOFF_MS = 5 * 60 * 1_000;
  * `minIntervalMs` is the minimum interval that the receiver asks for, or null.
  */
 export type SendOutcome =
-  | { readonly _tag: "Committed"; readonly minIntervalMs: number | null }
+  | {
+      readonly _tag: "Committed";
+      readonly minIntervalMs: number | null;
+      /** False when the receiver refused the delta for good (for example HTTP 413). */
+      readonly delivered: boolean;
+    }
   | {
       readonly _tag: "Retry";
       readonly retryAtMs: number | null;
@@ -37,6 +42,25 @@ type Pacer = {
   /** Applies the outcome of a send. Returns true when the sender can drop the delta. */
   readonly apply: (outcome: SendOutcome, nowMs: number) => boolean;
   readonly stop: () => void;
+  /** The state to store, so a restarted sender keeps its pace. */
+  readonly state: () => PaceState;
+};
+
+/** The pace state of one sender. */
+export type PaceState = {
+  readonly stopped: boolean;
+  readonly lastSentAt: number | null;
+  readonly serverMinIntervalMs: number;
+  readonly retryAfterUntil: number;
+  readonly retryCount: number;
+};
+
+const FRESH: PaceState = {
+  stopped: false,
+  lastSentAt: null,
+  serverMinIntervalMs: 0,
+  retryAfterUntil: 0,
+  retryCount: 0,
 };
 
 const backoffMs = (attempt: number): number => {
@@ -46,12 +70,12 @@ const backoffMs = (attempt: number): number => {
 };
 
 /** Creates the pace state of one sender with a configured minimum interval. */
-export const makePacer = (configuredMinIntervalMs: number): Pacer => {
-  let stopped = false;
-  let lastSentAt: number | null = null;
-  let serverMinIntervalMs = 0;
-  let retryAfterUntil = 0;
-  let retryCount = 0;
+export const makePacer = (configuredMinIntervalMs: number, initial: PaceState = FRESH): Pacer => {
+  let stopped = initial.stopped;
+  let lastSentAt = initial.lastSentAt;
+  let serverMinIntervalMs = initial.serverMinIntervalMs;
+  let retryAfterUntil = initial.retryAfterUntil;
+  let retryCount = initial.retryCount;
 
   const learnInterval = (minIntervalMs: number | null): void => {
     if (minIntervalMs !== null) {
@@ -100,5 +124,6 @@ export const makePacer = (configuredMinIntervalMs: number): Pacer => {
     stop: () => {
       stopped = true;
     },
+    state: () => ({ stopped, lastSentAt, serverMinIntervalMs, retryAfterUntil, retryCount }),
   };
 };
