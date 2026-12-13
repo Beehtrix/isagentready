@@ -36,10 +36,19 @@ const serverSettings = coverageContainerSettings({
   FALLOW_COMMIT_SHA: "0123456789abcdef0123456789abcdef01234567",
 });
 
-/** Bundles the entry with the plugins and output options of `build`, and gives the code and the hash. */
+/**
+ * The folder that the container provider bundles a runner in: the nearest folder of the entry
+ * with a `package.json` (`findCwdForBundle`).
+ */
+const RUNNER_DIR = fileURLToPath(new URL("../../apps/scan-runner", import.meta.url));
+
+/**
+ * Bundles the entry with the plugins and output options of `build`, and gives the code and the
+ * hash. The live container provider sets the bundle `cwd` and no output `dir`.
+ */
 const bundleWith = (build: typeof settings.build) =>
   Bundle.build(
-    { input: ENTRY, platform: "node", plugins: build?.input.plugins },
+    { input: ENTRY, cwd: RUNNER_DIR, platform: "node", plugins: build?.input.plugins },
     { format: "esm", ...build?.output },
   ).pipe(
     Effect.map(({ files: [entry], hash }) => ({

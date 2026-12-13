@@ -35,9 +35,10 @@ import {
   type InspectorApi,
 } from "@fallow-cli/beacon/profiler";
 import { loadSourceMapRemap } from "@fallow-cli/beacon/source-map-remap";
+import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Str from "effect/String";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** The project of this repository in Fallow Cloud. */
 export const FALLOW_PROJECT_ID = "isagentready/isagentready";
@@ -163,9 +164,9 @@ const NO_REMAP: RemapPosition = () => null;
 const KNOWN_ROOT = /^(?:apps|packages|lib|node_modules)\//;
 
 /**
- * Keeps only a remapped frame whose path the inventory can join. The deploy bundles a runner in
- * its own folder, so a map source of the runner itself can come out as `src/...`. Such a frame
- * keeps its bundled position.
+ * Keeps only a remapped frame whose path the inventory can join. Another frame keeps its bundled
+ * position. The bundle writes repository paths (`repositorySourcePath`), so this is a guard for a
+ * map that the build did not write.
  */
 export const inventoryRemap =
   (remap: RemapPosition): RemapPosition =>
@@ -303,6 +304,21 @@ export const runnerCoverage = (
 const repositoryRoot = fileURLToPath(new URL("../../../..", import.meta.url));
 
 /**
+ * Writes each source of a bundle map relative to the repository root, as the static inventory
+ * does (`sourcemapPathTransform`). The container provider bundles a runner in `apps/scan-runner`
+ * and often writes no output folder, so the default sources are `../src/...`. The remap cannot
+ * turn such a source into a repository path (#239). A source outside the repository keeps its
+ * default path.
+ */
+const repositorySourcePath = (relativeSourcePath: string, sourcemapPath: string): string => {
+  const encoded = Arr.join(Arr.map(Str.split("/")(relativeSourcePath), encodeURIComponent), "/");
+  const source = fileURLToPath(new URL(encoded, pathToFileURL(sourcemapPath)));
+  return Str.startsWith(repositoryRoot)(source)
+    ? Str.slice(repositoryRoot.length)(source)
+    : relativeSourcePath;
+};
+
+/**
  * The plugin counts only workspace source. Generated data modules stay out, as they stay out of
  * the static inventory (`tools/deploy/src/inventory.ts`).
  */
@@ -321,6 +337,7 @@ export type CoverageContainerSettings = {
     readonly output?: {
       readonly sourcemap: "inline";
       readonly sourcemapExcludeSources: true;
+      readonly sourcemapPathTransform: typeof repositorySourcePath;
     };
   };
 };
@@ -334,7 +351,8 @@ export type CoverageContainerSettings = {
  *   bundle still holds the beacon and the plugin code, but no runner starts the beacon.
  * - With a server-ingest key (`fallow_srv_k1_`), profiling runners (`scan-runner`, `tool-runner`,
  *   `audit-runner`) also emit inline source maps without embedded source text so
- *   `createCpuProfiler` can remap bundled frames locally inside the container image.
+ *   `createCpuProfiler` can remap bundled frames locally inside the container image. The map
+ *   sources are repository paths (`repositorySourcePath`).
  *   `outbound-runner` does not profile and omits inline source maps.
  */
 export const coverageContainerSettings = (
@@ -359,7 +377,13 @@ export const coverageContainerSettings = (
     build: {
       input: { plugins: [fallowCoveragePlugin({ root: repositoryRoot, ...COVERAGE_SCOPE })] },
       ...(shouldProfile(settings, surface)
-        ? { output: { sourcemap: "inline" as const, sourcemapExcludeSources: true as const } }
+        ? {
+            output: {
+              sourcemap: "inline" as const,
+              sourcemapExcludeSources: true as const,
+              sourcemapPathTransform: repositorySourcePath,
+            },
+          }
         : {}),
     },
   };

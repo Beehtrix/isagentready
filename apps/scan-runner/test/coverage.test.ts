@@ -10,6 +10,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { vi } from "vite-plus/test";
 import {
@@ -213,6 +214,33 @@ describe("inventoryRemap", () => {
   );
 });
 
+describe("the source paths of the runner bundle map", () => {
+  const repository = fileURLToPath(new URL("../../..", import.meta.url));
+  const transform = coverageContainerSettings({
+    FALLOW_INGEST_KEY: TEST_SERVER_INGEST_KEY,
+    FALLOW_COMMIT_SHA: SHA,
+  }).build?.output?.sourcemapPathTransform;
+
+  it("writes a source of a map in the default output folder of the runner as a repository path", () => {
+    expect(
+      transform?.("../src/scan/instances.ts", `${repository}apps/scan-runner/dist/index.mjs.map`),
+    ).toBe("apps/scan-runner/src/scan/instances.ts");
+  });
+
+  it("writes a source of a map in the build folder of Alchemy as a repository path", () => {
+    expect(
+      transform?.(
+        "../../../packages/scanner/src/utf8.ts",
+        `${repository}.alchemy/tmp/prd-scan-runner-container/index.mjs.map`,
+      ),
+    ).toBe("packages/scanner/src/utf8.ts");
+  });
+
+  it("keeps the default path of a source outside the repository", () => {
+    expect(transform?.("../src/a.ts", "/outside/dist/index.mjs.map")).toBe("../src/a.ts");
+  });
+});
+
 describe("coverageContainerSettings", () => {
   it("adds no environment and no plugin without a key", () => {
     const settings = coverageContainerSettings({ FALLOW_COMMIT_SHA: SHA });
@@ -245,6 +273,7 @@ describe("coverageContainerSettings", () => {
     ).toEqual({
       sourcemap: "inline",
       sourcemapExcludeSources: true,
+      sourcemapPathTransform: expect.any(Function),
     });
     expect(
       coverageContainerSettings(
