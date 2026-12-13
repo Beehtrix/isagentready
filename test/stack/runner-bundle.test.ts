@@ -18,11 +18,8 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import { fileURLToPath } from "node:url";
-import {
-  coverageContainerSettings,
-  createSourceMapRemapper,
-  loadDirectorySourceMaps,
-} from "../../apps/scan-runner/src/fallowCloud/runnerCoverage.ts";
+import { loadSourceMapRemap } from "@fallow-cli/beacon/source-map-remap";
+import { coverageContainerSettings } from "../../apps/scan-runner/src/fallowCloud/runnerCoverage.ts";
 
 /** A runner source file without imports below `apps/`, so the plugin instruments it. */
 const ENTRY = fileURLToPath(
@@ -105,14 +102,13 @@ describe("the runner bundle with coverage", () => {
 
           const bundlePath = path.join(dir, "index.mjs");
           yield* fs.writeFileString(bundlePath, applied.code);
-          const maps = yield* loadDirectorySourceMaps(dir);
+          const remap = yield* Effect.promise(() => loadSourceMapRemap(dir));
           const lines = Str.split("\n")(applied.code);
           const lineIndex = Arr.findFirstIndex(lines, (line) =>
             Str.includes("SCAN_RUNNER_SLOTS =")(line),
           );
           expect(lineIndex._tag).toBe("Some");
           if (lineIndex._tag === "Some") {
-            const remap = createSourceMapRemapper(maps);
             expect(remap(bundlePath, lineIndex.value + 1, 0)).toEqual({
               filePath: "apps/scan-runner/src/scan/instances.ts",
               line: 6,

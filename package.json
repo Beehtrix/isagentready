@@ -40,6 +40,7 @@
     "@effect/platform-node": "catalog:",
     "@effect/tsgo": "0.74.1",
     "@effect/vitest": "catalog:",
+    "@fallow-cli/beacon": "0.14.0",
     "@types/node": "26.6.11",
     "@varlock/1password-plugin": "2.0.7",
     "cf": "1.0.0-rc.7",

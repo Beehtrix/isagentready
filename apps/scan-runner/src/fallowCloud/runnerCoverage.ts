@@ -6,15 +6,14 @@
  *   `fallow_pub_k1_` or `fallow_srv_k1_`) and the full commit SHA (`FALLOW_COMMIT_SHA`).
  *   `tools/deploy` sets the SHA. Local development, the test lanes and the preview stage have no
  *   key, so the runners build no counters and send nothing.
- * - With coverage on, `istanbulPlugin` adds counters to the bundle, and the beacon sends the
+ * - With coverage on, `fallowCoveragePlugin` adds counters to the bundle, and the beacon sends the
  *   function counts. A payload holds file paths, function names, counts, the commit SHA and the
  *   runner name. It holds no request, URL, address or scanned domain.
  * - When `FALLOW_INGEST_KEY` is a server-ingest key (`fallow_srv_k1_`), the scan, tool and audit
  *   runners also emit inline source maps without embedded source text and run `createCpuProfiler`
  *   in manual window mode (`beginWindow` / `endWindow`). Inline maps travel inside `index.mjs` and
  *   `*.js` chunks into the container image (`@alchemy.run/cloudflare` copies `index.mjs` and `*.js`
- *   only, not `*.map`). Bundled frames remap locally through `node:module` `SourceMap` to
- *   repository-relative paths before upload.
+ *   only, not `*.map`). `loadSourceMapRemap` maps bundled frames to repository paths.
  * - The host destroys a scan, tool or audit container after its work. These runners take no
  *   timed snapshot (`manual`): they send the counts and profile before each answer
  *   (`RunnerCoverage.flush`), with a time limit. The host keeps the outbound runner warm for 30
@@ -22,36 +21,27 @@
  *   waits for a send.
  * - A bundle file can hold functions that run only in a Worker or on the deploy machine. A
  *   runner cannot see those calls, so a function outside `apps/scan-runner/` that did not run
- *   goes out as `untracked`, not as `never_called`.
+ *   goes out as `untracked`, not as `never_called` (`neverCalledPaths`).
  * - A full key (`fallow_live_k1_`) never reaches a container: a runner fetches untrusted sites.
  */
+import { createNodeBeacon, type BeaconConfig, type NodeBeacon } from "@fallow-cli/beacon";
 import {
-  createNodeBeacon,
-  type BeaconConfig,
-  type CoveragePayload,
-  type NodeBeacon,
-  type RemappedPosition,
-} from "@fallow-cli/beacon";
+  fallowCoveragePlugin,
+  type FallowCoveragePlugin,
+} from "@fallow-cli/beacon/coverage-plugin";
 import {
   createCpuProfiler,
   type CpuProfiler,
   type InspectorApi,
 } from "@fallow-cli/beacon/profiler";
-import { istanbulPlugin, type IstanbulPlugin } from "@isagentready/coverage-instrument";
-import * as Arr from "effect/Array";
+import { loadSourceMapRemap } from "@fallow-cli/beacon/source-map-remap";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
-import * as Option from "effect/Option";
-import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
-import { SourceMap, type SourceMapPayload } from "node:module";
 import { fileURLToPath } from "node:url";
 
 /** The project of this repository in Fallow Cloud. */
 export const FALLOW_PROJECT_ID = "isagentready/isagentready";
 
-const DEFAULT_ENDPOINT = "https://api.fallow.cloud";
 const PUBLISHABLE_INGEST_KEY_PREFIX = "fallow_pub_k1_";
 const SERVER_INGEST_KEY_PREFIX = "fallow_srv_k1_";
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
@@ -63,7 +53,8 @@ export type RunnerSurface = "scan-runner" | "tool-runner" | "audit-runner" | "ou
 type CoverageSettings = {
   readonly ingestKey: string;
   readonly commitSha: string;
-  readonly endpoint: string;
+  /** The ingest endpoint. Null selects the default endpoint of the beacon. */
+  readonly endpoint: string | null;
   readonly projectId: string;
   /** True when the key is a server-ingest key (`fallow_srv_k1_`), which accepts CPU profiles. */
   readonly cpuProfile: boolean;
@@ -89,7 +80,7 @@ export const coverageSettings = (variables: Variables): CoverageSettings | null 
     ? {
         ingestKey,
         commitSha,
-        endpoint: endpoint === "" ? DEFAULT_ENDPOINT : endpoint,
+        endpoint: endpoint === "" ? null : endpoint,
         projectId: projectId === "" ? FALLOW_PROJECT_ID : projectId,
         cpuProfile: Str.startsWith(SERVER_INGEST_KEY_PREFIX)(ingestKey),
       }
@@ -107,161 +98,18 @@ const SEND_PLANS: Record<
   "outbound-runner": { snapshotSchedule: "interval", flushIntervalMs: 10_000 },
 };
 
-/** The files that only the runner containers run. */
-const RUNNER_ONLY = "apps/scan-runner/";
-
-/**
- * Marks each function outside the runner files that did not run as `untracked`: a Worker or the
- * deploy machine can run it, and a runner cannot see that.
- */
-const untrackSharedCode = (payload: CoveragePayload): CoveragePayload => ({
-  ...payload,
-  functions: Arr.map(payload.functions, (entry) =>
-    entry.hitCount === 0 && !Str.startsWith(RUNNER_ONLY)(entry.filePath)
-      ? { ...entry, trackingState: "untracked" }
-      : entry,
-  ),
-});
-
-const REPO_SOURCE_PATH = /(?:^|\/)((?:apps|packages|lib)\/[^/]+\/src\/.+)$/;
-const NODE_MODULES_PART = "node_modules/";
-
-/**
- * Normalizes a source-map `originalSource` to a repository-relative path or a `node_modules/...`
- * path so no absolute build-machine path reaches Fallow Cloud. Returns null for unknown paths.
- */
-export const normalizeSourcePath = (source: string): string | null => {
-  const posix = Str.replaceAll("\\", "/")(source);
-  const nodeModulesAt = Str.lastIndexOf(NODE_MODULES_PART)(posix);
-  if (Option.isSome(nodeModulesAt)) {
-    return Str.slice(nodeModulesAt.value)(posix);
-  }
-  const match = REPO_SOURCE_PATH.exec(posix);
-  return match?.[1] ?? null;
-};
-
-const isSourceMapPayload = (value: unknown): value is SourceMapPayload =>
-  typeof value === "object" &&
-  value !== null &&
-  typeof Reflect.get(value, "version") === "number" &&
-  typeof Reflect.get(value, "mappings") === "string" &&
-  Arr.isArray(Reflect.get(value, "sources"));
-
-const INLINE_SOURCE_MAP_PREFIX = `${"/"}/# sourceMappingURL=data:application/json;`;
-const BASE64_MARKER = "base64,";
-const decodeUnknownJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
-
-const parseSourceMapJson = (json: string): SourceMap | null => {
-  const parsed = decodeUnknownJson(json);
-  if (Option.isNone(parsed) || !isSourceMapPayload(parsed.value)) {
-    return null;
-  }
-  const payload = parsed.value;
-  return Option.getOrNull(Effect.runSync(Effect.option(Effect.try(() => new SourceMap(payload)))));
-};
-
-/** Extracts an inline base64 source map from the last non-empty line of a bundled file. */
-const extractInlineSourceMap = (code: string): SourceMap | null => {
-  const markerAt = Str.lastIndexOf(INLINE_SOURCE_MAP_PREFIX)(code);
-  if (Option.isNone(markerAt)) {
-    return null;
-  }
-  if (markerAt.value > 0 && code[markerAt.value - 1] !== "\n") {
-    return null;
-  }
-  const tail = Str.trimEnd(Str.slice(markerAt.value)(code));
-  if (Str.includes("\n")(tail)) {
-    return null;
-  }
-  const base64At = Str.indexOf(BASE64_MARKER)(tail);
-  if (Option.isNone(base64At)) {
-    return null;
-  }
-  const encoded = Str.slice(base64At.value + BASE64_MARKER.length)(tail);
-  return parseSourceMapJson(Buffer.from(encoded, "base64").toString("utf8"));
-};
-
-const isBundleScript = (name: string): boolean =>
-  Str.endsWith(".mjs")(name) || Str.endsWith(".js")(name);
-
-/**
- * Reads sibling `.map` files or inline base64 source maps for every `.mjs` and `.js` file in
- * `directory`. Unreadable files are skipped.
- */
-export const loadDirectorySourceMaps = (
-  directory: string,
-): Effect.Effect<ReadonlyMap<string, SourceMap>, never, FileSystem.FileSystem | Path.Path> =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const entries = yield* fs
-      .readDirectory(directory)
-      .pipe(Effect.orElseSucceed((): Array<string> => []));
-    const entrySet = new Set(entries);
-    const maps = new Map<string, SourceMap>();
-    for (const name of Arr.filter(entries, isBundleScript)) {
-      const fullPath = path.join(directory, name);
-      const sibling = entrySet.has(`${name}.map`)
-        ? yield* fs.readFileString(`${fullPath}.map`).pipe(
-            Effect.map(parseSourceMapJson),
-            Effect.orElseSucceed(() => null),
-          )
-        : null;
-      const sourceMap =
-        sibling ??
-        (yield* fs.readFileString(fullPath).pipe(
-          Effect.map(extractInlineSourceMap),
-          Effect.orElseSucceed(() => null),
-        ));
-      if (sourceMap === null) {
-        continue;
-      }
-      maps.set(fullPath, sourceMap);
-      const resolved = yield* fs.realPath(fullPath).pipe(Effect.orElseSucceed(() => fullPath));
-      if (resolved !== fullPath) {
-        maps.set(resolved, sourceMap);
-      }
-    }
-    return maps;
-  });
-
-/**
- * Remaps a bundled runtime frame `(filePath, 1-based line, 0-based column)` using the preloaded
- * source maps for the bundle directory.
- */
-export const createSourceMapRemapper =
-  (maps: ReadonlyMap<string, SourceMap>): NonNullable<BeaconConfig["remapPosition"]> =>
-  (filePath, line, column): RemappedPosition | null => {
-    const sourceMap = maps.get(filePath);
-    if (sourceMap === undefined) {
-      return null;
-    }
-    const entry = sourceMap.findEntry(line - 1, column);
-    if (!("originalSource" in entry) || typeof entry.originalSource !== "string") {
-      return null;
-    }
-    const normalized = normalizeSourcePath(entry.originalSource);
-    if (normalized === null) {
-      return null;
-    }
-    return {
-      filePath: normalized,
-      line: entry.originalLine + 1,
-      column: entry.originalColumn,
-    };
-  };
-
 /** The beacon configuration of one runner. It reads only the counters of the bundle. */
 const beaconConfig = (settings: CoverageSettings, surface: RunnerSurface): BeaconConfig => ({
   apiKey: settings.ingestKey,
   projectId: settings.projectId,
-  endpoint: settings.endpoint,
+  ...(settings.endpoint === null ? {} : { endpoint: settings.endpoint }),
   commitSha: settings.commitSha,
   coverageOrigin: "production",
   coverageSource: "istanbul",
   runtimeSurface: surface,
   ...SEND_PLANS[surface],
-  beforeSend: untrackSharedCode,
+  // Only the runner files run in the containers alone. Other unhit functions go out as `untracked`.
+  neverCalledPaths: [/^apps\/scan-runner\//],
   // Workers Logs keep these lines. They name the reason, never the key.
   onRuntimeMismatch: (detail) => {
     Effect.runSync(Effect.logError(`Fallow Cloud coverage is off in ${surface}: ${detail.reason}`));
@@ -295,28 +143,6 @@ const shouldProfile = (settings: CoverageSettings | null, surface: RunnerSurface
  */
 const MAX_MANUAL_WINDOW_MS = 200_000;
 
-/**
- * The manual CPU profiler of a scan, tool or audit runner when `FALLOW_INGEST_KEY` is a
- * server-ingest key (`fallow_srv_k1_`), or null otherwise.
- */
-const coverageProfiler = (
-  settings: CoverageSettings | null,
-  surface: RunnerSurface,
-  sourceMaps: ReadonlyMap<string, SourceMap>,
-  inspectorApi?: InspectorApi,
-): CpuProfiler | null =>
-  shouldProfile(settings, surface) && settings !== null
-    ? createCpuProfiler(
-        {
-          ...beaconConfig(settings, surface),
-          schedule: "manual",
-          maxManualWindowMs: MAX_MANUAL_WINDOW_MS,
-          remapPosition: createSourceMapRemapper(sourceMaps),
-        },
-        inspectorApi,
-      )
-    : null;
-
 /** The longest wait for one send of the counts or profile. A slow Fallow Cloud does not hold a scan longer. */
 const FLUSH_LIMIT = "2 seconds";
 const BEGIN_WINDOW_LIMIT = "1 second";
@@ -327,28 +153,44 @@ const BEGIN_WINDOW_LIMIT = "1 second";
  */
 const SOURCE_MAP_LOAD_LIMIT = "5 seconds";
 
-const loadProfilerMaps = (
+type RemapPosition = NonNullable<BeaconConfig["remapPosition"]>;
+
+/** Keeps each frame at its bundled position. */
+const NO_REMAP: RemapPosition = () => null;
+
+/** The remap of the bundle frames. A frame without a map keeps its bundled position. */
+const loadRemap = (
   surface: RunnerSurface,
   sourceMapDir: string | undefined,
-): Effect.Effect<ReadonlyMap<string, SourceMap>> =>
-  Effect.gen(function* () {
-    const fs = yield* Effect.serviceOption(FileSystem.FileSystem);
-    const path = yield* Effect.serviceOption(Path.Path);
-    if (Option.isNone(fs) || Option.isNone(path)) {
-      return new Map<string, SourceMap>();
-    }
-    const directory = sourceMapDir ?? path.value.dirname(fileURLToPath(import.meta.url));
-    const maps = yield* loadDirectorySourceMaps(directory).pipe(
-      Effect.provideService(FileSystem.FileSystem, fs.value),
-      Effect.provideService(Path.Path, path.value),
-      Effect.timeout(SOURCE_MAP_LOAD_LIMIT),
-      Effect.orElseSucceed((): ReadonlyMap<string, SourceMap> => new Map()),
-    );
-    if (maps.size === 0) {
-      yield* Effect.logWarning(`Fallow Cloud CPU profiler loaded no source maps for ${surface}`);
-    }
-    return maps;
-  });
+): Effect.Effect<RemapPosition> =>
+  Effect.tryPromise(() =>
+    loadSourceMapRemap(sourceMapDir ?? fileURLToPath(new URL(".", import.meta.url))),
+  ).pipe(
+    Effect.timeout(SOURCE_MAP_LOAD_LIMIT),
+    Effect.catch(() =>
+      Effect.as(
+        Effect.logWarning(`Fallow Cloud CPU profiler loaded no source maps for ${surface}`),
+        NO_REMAP,
+      ),
+    ),
+  );
+
+/** The manual CPU profiler of a scan, tool or audit runner with a server-ingest key. */
+const coverageProfiler = (
+  settings: CoverageSettings,
+  surface: RunnerSurface,
+  remapPosition: RemapPosition,
+  inspectorApi?: InspectorApi,
+): CpuProfiler =>
+  createCpuProfiler(
+    {
+      ...beaconConfig(settings, surface),
+      schedule: "manual",
+      maxManualWindowMs: MAX_MANUAL_WINDOW_MS,
+      remapPosition,
+    },
+    inspectorApi,
+  );
 
 /** Optional overrides for tests. */
 type RunnerCoverageOptions = {
@@ -373,20 +215,27 @@ type RunnerCoverage = {
   readonly stop: Effect.Effect<void>;
 };
 
+/** Runs a promise of the beacon with a time limit. It never fails. */
+const settle = (run: () => Promise<unknown>): Effect.Effect<void> =>
+  Effect.tryPromise(run).pipe(Effect.timeout(FLUSH_LIMIT), Effect.ignore);
+
 /** The coverage and optional CPU profiler of one runner. */
 export const runnerCoverage = (
   settings: CoverageSettings | null,
   surface: RunnerSurface,
   options?: RunnerCoverageOptions,
 ): RunnerCoverage => {
+  if (settings === null) {
+    return { start: Effect.void, beginWindow: Effect.void, flush: Effect.void, stop: Effect.void };
+  }
   let beacon: NodeBeacon | null = null;
   let profiler: CpuProfiler | null = null;
   const start = Effect.gen(function* () {
     beacon ??= coverageBeacon(settings, surface, options?.flushIntervalMs);
     beacon?.start();
     if (profiler === null && shouldProfile(settings, surface)) {
-      const maps = yield* loadProfilerMaps(surface, options?.sourceMapDir);
-      profiler = coverageProfiler(settings, surface, maps, options?.inspectorApi);
+      const remap = yield* loadRemap(surface, options?.sourceMapDir);
+      profiler = coverageProfiler(settings, surface, remap, options?.inspectorApi);
     }
     profiler?.start();
   });
@@ -402,23 +251,19 @@ export const runnerCoverage = (
   const flush = Effect.suspend(() => {
     const startedBeacon = beacon;
     const startedProfiler = profiler;
-    if (startedBeacon === null && startedProfiler === null) {
-      return Effect.void;
-    }
-    const flushBeacon =
-      startedBeacon === null
-        ? Effect.void
-        : Effect.tryPromise(() => startedBeacon.flush()).pipe(Effect.ignore);
-    const flushProfiler =
-      startedProfiler === null
-        ? Effect.void
-        : Effect.tryPromise(() => startedProfiler.endWindow()).pipe(
-            Effect.ignore,
-            Effect.andThen(Effect.tryPromise(() => startedProfiler.flush()).pipe(Effect.ignore)),
-          );
-    return Effect.all([flushBeacon, flushProfiler], { concurrency: "unbounded" }).pipe(
-      Effect.timeout(FLUSH_LIMIT),
-      Effect.ignore,
+    return Effect.all(
+      [
+        startedBeacon === null ? Effect.void : settle(() => startedBeacon.flush()),
+        startedProfiler === null
+          ? Effect.void
+          : settle(() =>
+              startedProfiler
+                .endWindow()
+                .catch(() => undefined)
+                .then(() => startedProfiler.flush()),
+            ),
+      ],
+      { concurrency: "unbounded", discard: true },
     );
   });
   const stop = Effect.suspend(() => {
@@ -426,34 +271,28 @@ export const runnerCoverage = (
     const startedProfiler = profiler;
     beacon = null;
     profiler = null;
-    if (startedBeacon === null && startedProfiler === null) {
-      return Effect.void;
-    }
-    const stopBeacon =
-      startedBeacon === null
-        ? Effect.void
-        : Effect.tryPromise(() => startedBeacon.stop()).pipe(Effect.ignore);
-    const stopProfiler =
-      startedProfiler === null
-        ? Effect.void
-        : Effect.tryPromise(() => startedProfiler.stop()).pipe(Effect.ignore);
-    return Effect.all([stopBeacon, stopProfiler], { concurrency: "unbounded" }).pipe(
-      Effect.timeout(FLUSH_LIMIT),
-      Effect.ignore,
+    return Effect.all(
+      [
+        startedBeacon === null ? Effect.void : settle(() => startedBeacon.stop()),
+        startedProfiler === null ? Effect.void : settle(() => startedProfiler.stop()),
+      ],
+      { concurrency: "unbounded", discard: true },
     );
   });
-  return settings === null
-    ? {
-        start: Effect.void,
-        beginWindow: Effect.void,
-        flush: Effect.void,
-        stop: Effect.void,
-      }
-    : { start, beginWindow, flush, stop };
+  return { start, beginWindow, flush, stop };
 };
 
 /** The root of the repository: the counters use paths relative to it. */
 const repositoryRoot = fileURLToPath(new URL("../../../..", import.meta.url));
+
+/**
+ * The plugin counts only workspace source. Generated data modules stay out, as they stay out of
+ * the static inventory (`tools/deploy/src/inventory.ts`).
+ */
+const COVERAGE_SCOPE = {
+  include: [/^(?:apps|packages|lib)\//],
+  exclude: [/^packages\/rendering\/src\/font-data\.ts$/, /^packages\/i18n\/src\/paraglide\//],
+};
 
 /** The container settings that coverage adds. They are empty when coverage is off. */
 export type CoverageContainerSettings = {
@@ -461,7 +300,7 @@ export type CoverageContainerSettings = {
   readonly external?: Array<string>;
   readonly autoInstallExternals?: boolean;
   readonly build?: {
-    readonly input: { readonly plugins: Array<IstanbulPlugin> };
+    readonly input: { readonly plugins: Array<FallowCoveragePlugin> };
     readonly output?: {
       readonly sourcemap: "inline";
       readonly sourcemapExcludeSources: true;
@@ -501,7 +340,7 @@ export const coverageContainerSettings = (
       ...(projectId === "" ? {} : { FALLOW_PROJECT_ID: projectId }),
     },
     build: {
-      input: { plugins: [istanbulPlugin(repositoryRoot)] },
+      input: { plugins: [fallowCoveragePlugin({ root: repositoryRoot, ...COVERAGE_SCOPE })] },
       ...(shouldProfile(settings, surface)
         ? { output: { sourcemap: "inline" as const, sourcemapExcludeSources: true as const } }
         : {}),

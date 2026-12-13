@@ -50,7 +50,7 @@ pnpm test:stack  # Full stack integration tests in local workerd and Docker
 
 - `apps/`: deployable units (`api` Worker, `scan-runner` containers, `web` TanStack Start Worker)
 - `packages/`: product packages (`scanner`, `report`, `db`, `rendering`, `monitoring`, `site-audits`, `ui`, `i18n`, and page packages)
-- `lib/`: standalone libraries with no product imports (`outbound-transport`, `email-address`, `coverage-instrument`, `test-support`)
+- `lib/`: standalone libraries with no product imports (`outbound-transport`, `email-address`, `test-support`)
 - `tools/`: command-line tools (`scan`, `benchmarks`, `deploy`, `env`)
 - `tooling/`: lint rules, fallow architecture rules, font fetch scripts, local D1 helper, and credential-free dev script
 - `test/stack/`: full-stack tests

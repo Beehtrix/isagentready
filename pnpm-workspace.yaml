@@ -54,7 +54,7 @@ minimumReleaseAgeExclude:
   - "@storybook/react-vite@11.0.0"
   - "@storybook/react@11.0.0"
   - storybook@11.0.0
-  - "@fallow-cli/beacon@0.12.0"
+  - "@fallow-cli/beacon@0.14.0"
 
 # Alchemy depends on @effect/sql-d1 ^4.1.4. The override keeps it in step with effect.
 overrides:

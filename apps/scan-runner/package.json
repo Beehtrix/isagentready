@@ -18,12 +18,12 @@
   },
   "dependencies": {
     "@alchemy.run/cloudflare": "catalog:",
-    "@fallow-cli/beacon": "0.12.0",
-    "@isagentready/coverage-instrument": "workspace:*",
+    "@fallow-cli/beacon": "0.14.0",
     "@isagentready/outbound-transport": "workspace:*",
     "@isagentready/scanner": "workspace:*",
     "@isagentready/site-audits": "workspace:*",
     "@isagentready/tools": "workspace:*",
-    "effect": "catalog:"
+    "effect": "catalog:",
+    "oxc-coverage-instrument": "0.22.0"
   }
 }
