@@ -79,11 +79,8 @@ import {
 import { siteAuditTestConfig, testRoutesConfig } from "./config/testLane.ts";
 import { ToolQuotaLimits } from "./tools/quota.ts";
 import { searchIndexing } from "./config/indexing.ts";
-import {
-  apiCoverageConfig,
-  hasValidCoverageEnv,
-  makeApiCoverage,
-} from "./fallowCloud/apiCoverage.ts";
+import { makeApiCoverage, readApiCoverageSettings } from "./fallowCloud/apiCoverage.ts";
+import { CoverageRelay, CoverageRelayLive, relayDelivery } from "./CoverageRelay.ts";
 import { indexedResponse } from "./http/frame/indexed.ts";
 import { RequestLimits, requestLimits } from "./http/frame/rateLimit.ts";
 import { ToolRunLeaseLive } from "./ToolRunLease.ts";
@@ -201,6 +198,7 @@ const workerServices = (
     Layer.provideMerge(ScanQuotaCounterLive),
     Layer.provideMerge(ScanAdmissionQueueLive),
     Layer.provideMerge(RenderGateLive),
+    Layer.provideMerge(CoverageRelayLive),
     Layer.provideMerge(Cloudflare.Workers.BrowserBinding),
     Layer.provideMerge(Cloudflare.D1.QueryDatabaseBinding),
     Layer.provideMerge(Cloudflare.R2.ReadWriteBucketBinding),
@@ -244,35 +242,7 @@ export const apiRuntime = Effect.gen(function* () {
   const toolLimits = yield* toolRunLimits;
   const quotaLimits = yield* toolQuotaLimits;
   const testRoutes = yield* testRoutesConfig;
-  // Validate credentials before reading Effect Config during Alchemy's plan phase so an invalid
-  // or full key never binds as a Worker secret even outside `tools/deploy`.
-  const coverage = makeApiCoverage(
-    !globalThis.__ALCHEMY_RUNTIME__ && !hasValidCoverageEnv(process.env)
-      ? null
-      : yield* apiCoverageConfig,
-  );
-  const scheduleCoverage = (
-    drive: (schedule: (promise: Promise<unknown>) => void) => void,
-  ): Effect.Effect<void, never, RuntimeContext> =>
-    Effect.suspend(() => {
-      const pending: Array<Promise<unknown>> = [];
-      drive((promise) => {
-        pending.push(promise);
-      });
-      return pending.length === 0
-        ? Effect.void
-        : Cloudflare.waitUntil(
-            Effect.forEach(
-              pending,
-              (promise) => Effect.tryPromise(() => promise).pipe(Effect.ignore),
-              {
-                concurrency: "unbounded",
-              },
-            ),
-          ).pipe(Effect.catchDefect(() => Effect.void));
-    });
-  const recordCoverage = scheduleCoverage(coverage.recordRequest);
-  const flushCoverage = scheduleCoverage(coverage.flush);
+  const coverage = makeApiCoverage(yield* readApiCoverageSettings);
   // Each stage except production marks each response for search engines (`config/indexing.ts`).
   const indexed = indexedResponse(
     searchIndexing(
@@ -281,6 +251,30 @@ export const apiRuntime = Effect.gen(function* () {
   );
   return yield* Effect.gen(function* () {
     const bindings = yield* bindScanStorage;
+    const coverageRelays = yield* CoverageRelay;
+    const scheduleCoverage = (
+      drive: typeof coverage.flush,
+    ): Effect.Effect<void, never, RuntimeContext> =>
+      Effect.flatMap(Effect.context<RuntimeContext>(), (context) => {
+        const pending: Array<Promise<unknown>> = [];
+        drive(
+          (promise) => {
+            pending.push(promise);
+          },
+          relayDelivery(coverageRelays, context),
+        );
+        return pending.length === 0
+          ? Effect.void
+          : Cloudflare.waitUntil(
+              Effect.forEach(
+                pending,
+                (promise) => Effect.tryPromise(() => promise).pipe(Effect.ignore),
+                { concurrency: "unbounded" },
+              ),
+            ).pipe(Effect.catchDefect(() => Effect.void));
+      });
+    const recordCoverage = scheduleCoverage(coverage.recordRequest);
+    const flushCoverage = scheduleCoverage(coverage.flush);
     const services = Layer.merge(
       apiServicesLayer(bindings, yield* bindScanWorkflow),
       reportMailerLayer(yield* LeadMailOutbox),
