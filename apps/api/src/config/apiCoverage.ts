@@ -13,6 +13,7 @@ import {
   type CloudflareRelayNamespace,
   createCloudflareBeacon,
 } from "@fallow-cli/beacon/cloudflare";
+import * as Arr from "effect/Array";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -22,16 +23,50 @@ import * as Str from "effect/String";
 /** The project of this repository in Fallow Cloud. */
 export const FALLOW_PROJECT_ID = "isagentready/isagentready";
 
+/** The beacon needs an explicit endpoint: without one it sends nothing. */
+const DEFAULT_ENDPOINT = "https://api.fallow.cloud";
 const PUBLISHABLE_INGEST_KEY_PREFIX = "fallow_pub_k1_";
 const SERVER_INGEST_KEY_PREFIX = "fallow_srv_k1_";
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
+
+/**
+ * The API files that run only in the `fetch` isolate. An unhit function in another file goes out
+ * as `untracked`: a Durable Object, a Workflow, a Queue consumer, a runner or the Website Worker
+ * can run it. The excluded files run in other isolates or hold routes of the test lanes only.
+ */
+const FETCH_ONLY_DIRECTORIES = [
+  "http",
+  "a2a",
+  "badge",
+  "discovery",
+  "favicon",
+  "mcp",
+  "monitoringWeb",
+  "pages",
+  "scanPage",
+];
+const OTHER_ISOLATE_FILES = [
+  "http/frame/capped.ts",
+  "http/frame/inspect.ts",
+  "http/frame/problem.ts",
+  "favicon/faviconCache.ts",
+  "favicon/faviconFetch.ts",
+  "scanPage/services.ts",
+  "scanPage/testSeed.ts",
+  "monitoringWeb/testHooks.ts",
+];
+const FETCH_ONLY_PATHS: Array<RegExp> = [
+  new RegExp(
+    `^(?!apps/api/src/(?:${Arr.join(Arr.map(OTHER_ISOLATE_FILES, Str.replaceAll(".", "\\.")), "|")})$)` +
+      `apps/api/src/(?:${Arr.join(FETCH_ONLY_DIRECTORIES, "|")})/`,
+  ),
+];
 
 /** The coverage settings of one API Worker deploy. */
 type ApiCoverageSettings = {
   readonly ingestKey: string;
   readonly commitSha: string;
-  /** The ingest endpoint. Null selects the default endpoint of the beacon. */
-  readonly endpoint: string | null;
+  readonly endpoint: string;
   readonly projectId: string;
 };
 
@@ -52,7 +87,7 @@ export const apiCoverageSettings = (input: {
     ? {
         ingestKey: input.ingestKey,
         commitSha: input.commitSha,
-        endpoint: endpoint === "" ? null : endpoint,
+        endpoint: endpoint === "" ? DEFAULT_ENDPOINT : endpoint,
         projectId: projectId === "" ? FALLOW_PROJECT_ID : projectId,
       }
     : null;
@@ -116,10 +151,13 @@ export const apiCoverageBeacon = (
         apiKey: settings.ingestKey,
         commitSha: settings.commitSha,
         projectId: settings.projectId,
-        ...(settings.endpoint === null ? {} : { endpoint: settings.endpoint }),
+        endpoint: settings.endpoint,
         coverageOrigin: "production",
         runtimeSurface: "api-worker",
         relay,
+        // One push in each interval for each isolate, as the relay sends once in 30 seconds.
+        minFlushIntervalMs: 30_000,
+        neverCalledPaths: FETCH_ONLY_PATHS,
         // Workers Logs keep this line. It names the reason, never the key.
         onRuntimeMismatch: (detail) => {
           Effect.runSync(

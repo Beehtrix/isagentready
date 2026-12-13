@@ -3,6 +3,8 @@ import type { CloudflareRelayNamespace } from "@fallow-cli/beacon/cloudflare";
 import * as Arr from "effect/Array";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as Rec from "effect/Record";
+import * as Str from "effect/String";
 import { vi } from "vite-plus/test";
 import {
   apiCoverageBeacon,
@@ -36,6 +38,7 @@ const transformWith = (
   });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   Reflect.deleteProperty(globalThis, "__coverage__");
 });
@@ -148,7 +151,7 @@ describe("apiCoverageConfig", () => {
     expect(resolveConfig({ FALLOW_INGEST_KEY: TEST_PUB_KEY, FALLOW_COMMIT_SHA: SHA })).toEqual({
       ingestKey: TEST_PUB_KEY,
       commitSha: SHA,
-      endpoint: null,
+      endpoint: "https://api.fallow.cloud",
       projectId: FALLOW_PROJECT_ID,
     });
     expect(
@@ -189,11 +192,13 @@ const recordingRelay = (): {
   };
 };
 
-/** Installs counters for one file with one called function, as the plugin builds them. */
-const installCounters = (): void => {
-  Reflect.set(globalThis, "__coverage__", {
-    "apps/api/src/sample.ts": {
-      path: "apps/api/src/sample.ts",
+/** Installs counters with one function for each file, as the plugin builds them. */
+const installCounters = (hits: Readonly<Record<string, number>>): void => {
+  Reflect.set(
+    globalThis,
+    "__coverage__",
+    Rec.map(hits, (hitCount, path) => ({
+      path,
       fnMap: {
         "0": {
           name: "counted",
@@ -202,21 +207,43 @@ const installCounters = (): void => {
           line: 1,
         },
       },
-      f: { "0": 3 },
+      f: { "0": hitCount },
       statementMap: {},
       s: {},
       branchMap: {},
       b: {},
-    },
-  });
+    })),
+  );
 };
 
-const onSettings = apiCoverageSettings({
-  ingestKey: TEST_SRV_KEY,
-  commitSha: SHA,
-  endpoint: ENDPOINT,
-  projectId: FALLOW_PROJECT_ID,
-});
+const settingsWith = (endpoint: string) =>
+  apiCoverageSettings({
+    ingestKey: TEST_SRV_KEY,
+    commitSha: SHA,
+    endpoint,
+    projectId: FALLOW_PROJECT_ID,
+  });
+
+const onSettings = settingsWith(ENDPOINT);
+
+/** Gives one beacon call the `waitUntil` of a request and waits for its work. */
+const drive = (run: (context: { waitUntil: (promise: Promise<unknown>) => void }) => unknown) =>
+  Effect.gen(function* () {
+    const waits: Array<Promise<unknown>> = [];
+    yield* Effect.promise(() =>
+      Promise.resolve(run({ waitUntil: (promise) => waits.push(promise) })),
+    );
+    yield* Effect.forEach(waits, (wait) => Effect.promise(() => wait), { discard: true });
+  });
+
+/** The `file:state` pairs of the functions in each push. */
+const trackingStates = (pushes: ReadonlyArray<Push>): ReadonlyArray<string> =>
+  Arr.flatMap(pushes, (push) =>
+    Arr.map(
+      [...Str.matchAll(push.body, /"filePath":"([^"]+)"[^}]*?"trackingState":"([^"]+)"/g)],
+      (match) => `${match[1] ?? ""}:${match[2] ?? ""}`,
+    ),
+  );
 
 describe("apiCoverageBeacon", () => {
   it("is off without settings or without the relay binding", () => {
@@ -231,15 +258,11 @@ describe("apiCoverageBeacon", () => {
         direct.push(input);
         return Promise.resolve(new Response(null, { status: 202 }));
       });
-      installCounters();
+      installCounters({ "apps/api/src/sample.ts": 3 });
       const { relay, pushes } = recordingRelay();
       const beacon = apiCoverageBeacon(onSettings, relay);
       expect(beacon).not.toBeNull();
-      const waits: Array<Promise<unknown>> = [];
-      if (beacon !== null) {
-        yield* Effect.promise(() => beacon.flush({ waitUntil: (promise) => waits.push(promise) }));
-      }
-      yield* Effect.forEach(waits, (wait) => Effect.promise(() => wait), { discard: true });
+      yield* drive((context) => beacon?.flush(context));
       beacon?.stop();
       expect(direct).toEqual([]);
       expect(Arr.map(pushes, (push) => push.url)).toEqual(["https://fallow-coverage-relay/push"]);
@@ -248,6 +271,61 @@ describe("apiCoverageBeacon", () => {
       expect(body).toContain('"runtimeSurface":"api-worker"');
       expect(body).toContain('"coverageOrigin":"production"');
       expect(body).toContain(SHA);
+    }),
+  );
+
+  it.live("pushes to the default ingest endpoint when the deploy sets none", () =>
+    Effect.gen(function* () {
+      installCounters({ "apps/api/src/sample.ts": 1 });
+      const { relay, pushes } = recordingRelay();
+      const beacon = apiCoverageBeacon(settingsWith(""), relay);
+      yield* drive((context) => beacon?.flush(context));
+      beacon?.stop();
+      expect(pushes.length).toBe(1);
+      expect(pushes[0]?.body ?? "").toContain('"endpoint":"https://api.fallow.cloud"');
+    }),
+  );
+
+  it.live("marks an unhit function as never called only in fetch-only API files", () =>
+    Effect.gen(function* () {
+      installCounters({
+        "apps/api/src/http/handlers/sample.ts": 0,
+        "apps/api/src/http/frame/capped.ts": 0,
+        "apps/api/src/scanPage/testSeed.ts": 0,
+        "apps/api/src/ScanCoordinator.ts": 0,
+        "packages/db/src/Scanning.ts": 0,
+      });
+      const { relay, pushes } = recordingRelay();
+      const beacon = apiCoverageBeacon(onSettings, relay);
+      yield* drive((context) => beacon?.flush(context));
+      beacon?.stop();
+      expect([...trackingStates(pushes)].sort()).toEqual([
+        "apps/api/src/ScanCoordinator.ts:untracked",
+        "apps/api/src/http/frame/capped.ts:untracked",
+        "apps/api/src/http/handlers/sample.ts:never_called",
+        "apps/api/src/scanPage/testSeed.ts:untracked",
+        "packages/db/src/Scanning.ts:untracked",
+      ]);
+    }),
+  );
+
+  it.live("pushes at most once in 30 seconds for the requests of one isolate", () =>
+    Effect.gen(function* () {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(1_800_000_000_000);
+      const { relay, pushes } = recordingRelay();
+      const beacon = apiCoverageBeacon(onSettings, relay);
+      installCounters({ "apps/api/src/sample.ts": 1 });
+      yield* drive((context) => beacon?.recordRequest(context));
+      installCounters({ "apps/api/src/sample.ts": 2 });
+      vi.setSystemTime(1_800_000_020_000);
+      yield* drive((context) => beacon?.recordRequest(context));
+      expect(pushes.length).toBe(1);
+      installCounters({ "apps/api/src/sample.ts": 3 });
+      vi.setSystemTime(1_800_000_031_000);
+      yield* drive((context) => beacon?.recordRequest(context));
+      beacon?.stop();
+      expect(pushes.length).toBe(2);
     }),
   );
 });

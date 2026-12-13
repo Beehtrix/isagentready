@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest";
 import type { InspectorApi, V8CpuProfile } from "@fallow-cli/beacon/profiler";
 import { fallowCoveragePlugin } from "@fallow-cli/beacon/coverage-plugin";
+import { loadSourceMapRemap } from "@fallow-cli/beacon/source-map-remap";
 import * as Arr from "effect/Array";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -16,6 +17,7 @@ import {
   coverageContainerSettings,
   coverageSettings,
   FALLOW_PROJECT_ID,
+  inventoryRemap,
   runnerCoverage,
 } from "../src/fallowCloud/runnerCoverage.ts";
 
@@ -149,7 +151,7 @@ describe("coverageSettings", () => {
     ).toEqual({
       ingestKey: TEST_INGEST_KEY,
       commitSha: SHA,
-      endpoint: null,
+      endpoint: "https://api.fallow.cloud",
       projectId: FALLOW_PROJECT_ID,
       cpuProfile: false,
     });
@@ -190,6 +192,26 @@ const singleEntryMapJson = (source: string): string =>
 
 const inlineMapComment = (source: string): string =>
   `//# sourceMappingURL=data:application/json;charset=utf-8;base64,${Buffer.from(singleEntryMapJson(source), "utf8").toString("base64")}`;
+
+describe("inventoryRemap", () => {
+  it.effect(
+    "keeps a repository or dependency path and drops a path that the inventory cannot join",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* bundleDir({
+          "shared.mjs": `export const x = 1;\n${inlineMapComment("../../packages/scanner/src/utf8.ts")}\n`,
+          "own.mjs": `export const y = 2;\n${inlineMapComment("../src/scan/instances.ts")}\n`,
+          "dependency.mjs": `export const z = 3;\n${inlineMapComment("../node_modules/effect/dist/Effect.js")}\n`,
+        });
+        const remap = inventoryRemap(yield* Effect.promise(() => loadSourceMapRemap(dir)));
+        expect(remap(`${dir}/shared.mjs`, 1, 0)?.filePath).toBe("packages/scanner/src/utf8.ts");
+        expect(remap(`${dir}/dependency.mjs`, 1, 0)?.filePath).toBe(
+          "node_modules/effect/dist/Effect.js",
+        );
+        expect(remap(`${dir}/own.mjs`, 1, 0)).toBeNull();
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
 
 describe("coverageContainerSettings", () => {
   it("adds no environment and no plugin without a key", () => {
@@ -313,6 +335,23 @@ describe("runnerCoverage", () => {
       yield* coverage.flush;
       yield* Effect.sleep("50 millis");
       expect(sent).toEqual([]);
+    }),
+  );
+
+  it.live("sends to the default ingest endpoint when the deploy sets none", () =>
+    Effect.gen(function* () {
+      const sent = recordFetch();
+      const counted = yield* loadCountedModule;
+      const coverage = runnerCoverage(
+        coverageSettings({ FALLOW_INGEST_KEY: TEST_INGEST_KEY, FALLOW_COMMIT_SHA: SHA }),
+        "tool-runner",
+      );
+      yield* coverage.start;
+      counted();
+      yield* coverage.flush;
+      expect(Arr.map(sent, (request) => request.url)).toEqual([
+        "https://api.fallow.cloud/v1/ingest",
+      ]);
     }),
   );
 

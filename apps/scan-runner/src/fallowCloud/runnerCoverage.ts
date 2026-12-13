@@ -42,6 +42,8 @@ import { fileURLToPath } from "node:url";
 /** The project of this repository in Fallow Cloud. */
 export const FALLOW_PROJECT_ID = "isagentready/isagentready";
 
+/** The beacon needs an explicit endpoint: without one it sends nothing. */
+const DEFAULT_ENDPOINT = "https://api.fallow.cloud";
 const PUBLISHABLE_INGEST_KEY_PREFIX = "fallow_pub_k1_";
 const SERVER_INGEST_KEY_PREFIX = "fallow_srv_k1_";
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
@@ -53,8 +55,7 @@ export type RunnerSurface = "scan-runner" | "tool-runner" | "audit-runner" | "ou
 type CoverageSettings = {
   readonly ingestKey: string;
   readonly commitSha: string;
-  /** The ingest endpoint. Null selects the default endpoint of the beacon. */
-  readonly endpoint: string | null;
+  readonly endpoint: string;
   readonly projectId: string;
   /** True when the key is a server-ingest key (`fallow_srv_k1_`), which accepts CPU profiles. */
   readonly cpuProfile: boolean;
@@ -80,7 +81,7 @@ export const coverageSettings = (variables: Variables): CoverageSettings | null 
     ? {
         ingestKey,
         commitSha,
-        endpoint: endpoint === "" ? null : endpoint,
+        endpoint: endpoint === "" ? DEFAULT_ENDPOINT : endpoint,
         projectId: projectId === "" ? FALLOW_PROJECT_ID : projectId,
         cpuProfile: Str.startsWith(SERVER_INGEST_KEY_PREFIX)(ingestKey),
       }
@@ -102,7 +103,7 @@ const SEND_PLANS: Record<
 const beaconConfig = (settings: CoverageSettings, surface: RunnerSurface): BeaconConfig => ({
   apiKey: settings.ingestKey,
   projectId: settings.projectId,
-  ...(settings.endpoint === null ? {} : { endpoint: settings.endpoint }),
+  endpoint: settings.endpoint,
   commitSha: settings.commitSha,
   coverageOrigin: "production",
   coverageSource: "istanbul",
@@ -158,6 +159,21 @@ type RemapPosition = NonNullable<BeaconConfig["remapPosition"]>;
 /** Keeps each frame at its bundled position. */
 const NO_REMAP: RemapPosition = () => null;
 
+/** The path roots of the static inventory and of the dependencies. */
+const KNOWN_ROOT = /^(?:apps|packages|lib|node_modules)\//;
+
+/**
+ * Keeps only a remapped frame whose path the inventory can join. The deploy bundles a runner in
+ * its own folder, so a map source of the runner itself can come out as `src/...`. Such a frame
+ * keeps its bundled position.
+ */
+export const inventoryRemap =
+  (remap: RemapPosition): RemapPosition =>
+  (filePath, line, column) => {
+    const position = remap(filePath, line, column);
+    return position !== null && KNOWN_ROOT.test(position.filePath ?? "") ? position : null;
+  };
+
 /** The remap of the bundle frames. A frame without a map keeps its bundled position. */
 const loadRemap = (
   surface: RunnerSurface,
@@ -166,6 +182,7 @@ const loadRemap = (
   Effect.tryPromise(() =>
     loadSourceMapRemap(sourceMapDir ?? fileURLToPath(new URL(".", import.meta.url))),
   ).pipe(
+    Effect.map(inventoryRemap),
     Effect.timeout(SOURCE_MAP_LOAD_LIMIT),
     Effect.catch(() =>
       Effect.as(
