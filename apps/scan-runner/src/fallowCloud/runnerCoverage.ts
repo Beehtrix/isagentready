@@ -305,10 +305,10 @@ const repositoryRoot = fileURLToPath(new URL("../../../..", import.meta.url));
 
 /**
  * Writes each source of a bundle map relative to the repository root, as the static inventory
- * does (`sourcemapPathTransform`). The container provider bundles a runner in `apps/scan-runner`
- * and often writes no output folder, so the default sources are `../src/...`. The remap cannot
- * turn such a source into a repository path (#239). A source outside the repository keeps its
- * default path.
+ * does (`sourcemapPathTransform`). By default the sources are relative to the output folder that
+ * Alchemy picks. Outside a deploy that is `apps/scan-runner/dist` (sources `../src/...`), and the
+ * folder can be outside the checkout. The remap cannot turn such a source into a repository path
+ * (#239). A source outside the repository keeps its default path.
  */
 const repositorySourcePath = (relativeSourcePath: string, sourcemapPath: string): string => {
   const encoded = Arr.join(Arr.map(Str.split("/")(relativeSourcePath), encodeURIComponent), "/");

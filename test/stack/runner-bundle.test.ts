@@ -44,12 +44,13 @@ const RUNNER_DIR = fileURLToPath(new URL("../../apps/scan-runner", import.meta.u
 
 /**
  * Bundles the entry with the plugins and output options of `build`, and gives the code and the
- * hash. The live container provider sets the bundle `cwd` and no output `dir`.
+ * hash. The container provider sets the bundle `cwd`. Alchemy picks the output folder: during a
+ * deploy it is `<dotAlchemy>/bundles/...`, outside a deploy it is the default `dist`.
  */
-const bundleWith = (build: typeof settings.build) =>
+const bundleWith = (build: typeof settings.build, dir?: string) =>
   Bundle.build(
     { input: ENTRY, cwd: RUNNER_DIR, platform: "node", plugins: build?.input.plugins },
-    { format: "esm", ...build?.output },
+    { format: "esm", ...build?.output, ...(dir === undefined ? {} : { dir }) },
   ).pipe(
     Effect.map(({ files: [entry], hash }) => ({
       hash,
@@ -71,6 +72,29 @@ const decodeInlineSourceMap = (code: string) =>
     const encoded =
       markerAt._tag === "Some" ? Str.slice(markerAt.value + marker.length)(lastLine) : "";
     return yield* decodeJson(Buffer.from(encoded, "base64").toString("utf8"));
+  });
+
+/** The source position of `SCAN_RUNNER_SLOTS` in the runner source. */
+const INSTANCES_POSITION = {
+  filePath: "apps/scan-runner/src/scan/instances.ts",
+  line: 6,
+  column: 0,
+};
+
+/** Writes the bundle to a new folder, as the image does, and remaps the `SCAN_RUNNER_SLOTS` line. */
+const remapRunnerSlots = (code: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "runner-bundle-map-" });
+    const bundlePath = path.join(dir, "index.mjs");
+    yield* fs.writeFileString(bundlePath, code);
+    const remap = yield* Effect.promise(() => loadSourceMapRemap(dir));
+    const lineIndex = Arr.findFirstIndex(Str.split("\n")(code), (line) =>
+      Str.includes("SCAN_RUNNER_SLOTS =")(line),
+    );
+    expect(lineIndex._tag).toBe("Some");
+    return lineIndex._tag === "Some" ? remap(bundlePath, lineIndex.value + 1, 0) : null;
   });
 
 describe("the runner bundle with coverage", () => {
@@ -96,9 +120,6 @@ describe("the runner bundle with coverage", () => {
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const fs = yield* FileSystem.FileSystem;
-          const path = yield* Path.Path;
-          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "runner-bundle-map-" });
           const applied = yield* bundleWith(serverSettings.build);
           const compared = yield* bundleWith(stripEffects(serverSettings).build);
           expect(compared.hash).toBe(applied.hash);
@@ -109,21 +130,21 @@ describe("the runner bundle with coverage", () => {
             expect(Reflect.has(decodedMap, "sourcesContent")).toBe(false);
           }
 
-          const bundlePath = path.join(dir, "index.mjs");
-          yield* fs.writeFileString(bundlePath, applied.code);
-          const remap = yield* Effect.promise(() => loadSourceMapRemap(dir));
-          const lines = Str.split("\n")(applied.code);
-          const lineIndex = Arr.findFirstIndex(lines, (line) =>
-            Str.includes("SCAN_RUNNER_SLOTS =")(line),
-          );
-          expect(lineIndex._tag).toBe("Some");
-          if (lineIndex._tag === "Some") {
-            expect(remap(bundlePath, lineIndex.value + 1, 0)).toEqual({
-              filePath: "apps/scan-runner/src/scan/instances.ts",
-              line: 6,
-              column: 0,
-            });
-          }
+          const remapped = yield* remapRunnerSlots(applied.code);
+          expect(remapped).toEqual(INSTANCES_POSITION);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "maps a runner frame to its repository path when the output folder is outside the checkout",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const outside = yield* fs.makeTempDirectoryScoped({ prefix: "runner-bundle-out-" });
+          const { code } = yield* bundleWith(serverSettings.build, outside);
+          expect(yield* remapRunnerSlots(code)).toEqual(INSTANCES_POSITION);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
