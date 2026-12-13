@@ -1,15 +1,17 @@
 diff --git a/lib/Diff.js b/lib/Diff.js
-index 5255142a606dae23b750a52e3674906bb8e61025..a87efa3424815280365cb500ae81c6b88140df01 100644
+index 5255142a606dae23b750a52e3674906bb8e61025..3fb9fbd8711145ad16c07e64b7bff84e76d9d23d 100644
 --- a/lib/Diff.js
 +++ b/lib/Diff.js
-@@ -107,6 +107,13 @@ ancestors = new WeakSet()) => {
+@@ -107,6 +107,15 @@ ancestors = new WeakSet()) => {
          value instanceof Uint8Array) {
          return value;
      }
-+    // isagentready patch: a plain function or a RegExp is a resolved leaf, for example a hook
-+    // or a filter of a bundler plugin in `build.input.plugins`. Without it, `diff` bundles with
-+    // a plugin without a handler.
-+    if ((typeof value === "function" && Object.getPrototypeOf(value) === Function.prototype) ||
++    // isagentready patch: a plain or async function or a RegExp is a resolved leaf, for example
++    // a hook or a filter of a bundler plugin in `build.input.plugins`. Without it, `diff` bundles
++    // with a plugin without a handler.
++    if ((typeof value === "function" &&
++        (Object.getPrototypeOf(value) === Function.prototype ||
++            Object.getPrototypeOf(value) === Object.getPrototypeOf(async () => { }))) ||
 +        value instanceof RegExp) {
 +        return value;
 +    }
@@ -17,18 +19,20 @@ index 5255142a606dae23b750a52e3674906bb8e61025..a87efa3424815280365cb500ae81c6b8
          return mapPlainData(value, ancestors, (child) => _stripEffects(child, ancestors));
      }
 diff --git a/src/Diff.ts b/src/Diff.ts
-index 2d6c9cf9b2085802032b65257120087d9870808d..b3b01ff665fd88fa665d9d175bba971eadab1548 100644
+index 2d6c9cf9b2085802032b65257120087d9870808d..5832163f8493283c337b4ee1cb1b62cbf28195b1 100644
 --- a/src/Diff.ts
 +++ b/src/Diff.ts
-@@ -145,6 +145,15 @@ const _stripEffects = (
+@@ -145,6 +145,17 @@ const _stripEffects = (
    ) {
      return value;
    }
-+  // isagentready patch: a plain function or a RegExp is a resolved leaf, for example a hook
-+  // or a filter of a bundler plugin in `build.input.plugins`. Without it, `diff` bundles with
-+  // a plugin without a handler.
++  // isagentready patch: a plain or async function or a RegExp is a resolved leaf, for example
++  // a hook or a filter of a bundler plugin in `build.input.plugins`. Without it, `diff` bundles
++  // with a plugin without a handler.
 +  if (
-+    (typeof value === "function" && Object.getPrototypeOf(value) === Function.prototype) ||
++    (typeof value === "function" &&
++      (Object.getPrototypeOf(value) === Function.prototype ||
++        Object.getPrototypeOf(value) === Object.getPrototypeOf(async () => {}))) ||
 +    value instanceof RegExp
 +  ) {
 +    return value;
