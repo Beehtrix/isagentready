@@ -1,40 +1,33 @@
 /**
- * Runtime coverage of the API Worker for Fallow Cloud.
+ * Runtime coverage of the API Worker for Fallow Cloud: the part that runs in each isolate.
  *
- * - Reads Istanbul counters from `globalThis.__coverage__` and sends incremental deltas inside
- *   `ctx.waitUntil` at most once per isolate in each flush interval (default 30 seconds).
- * - Commits the last acknowledged counter snapshot only after a 2xx response. On HTTP 429,
- *   the isolate keeps the unsent delta, honors `Retry-After` (or exponential backoff when the
- *   header is absent), and merges all subsequent hits into the next send.
+ * - Reads Istanbul counters from `globalThis.__coverage__` and gives incremental deltas to a
+ *   delivery function inside `ctx.waitUntil`, at most once per isolate in each flush interval
+ *   (default 30 seconds).
+ * - In production the delivery function sends the delta to one `CoverageRelay` Durable Object.
+ *   The object merges the deltas of all isolates and sends them to Fallow Cloud at a fixed
+ *   total rate (`CoverageRelay.ts`). A rate for each isolate does not limit the total: under
+ *   load, Cloudflare runs many isolates.
+ * - Commits the last delivered counter snapshot only after the delivery succeeds. A failed
+ *   delivery keeps the delta and merges all later hits into the next delivery.
  * - Coverage turns on only when the deploy sets an ingest key (`fallow_pub_k1_` or
  *   `fallow_srv_k1_`, bound as a Worker secret via `Config.Redacted`) and a full 40-hex commit
  *   SHA (`FALLOW_COMMIT_SHA`). Local development, test lanes and preview stages have no key.
- * - Durable Objects, Workflows, Queue consumers, runners and the Website Worker run in separate
- *   isolates or containers. Functions outside the HTTP-only directories of `apps/api/src/` that
- *   did not run go out as `untracked` instead of `never_called`, while functions that did run go
- *   out as `called`.
  */
-import type { CoveragePayload, FunctionCoverage } from "@fallow-cli/beacon";
-import type { CloudflareBeaconConfig } from "@fallow-cli/beacon/cloudflare";
+import type { FunctionCoverage } from "@fallow-cli/beacon";
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as DateTime from "effect/DateTime";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import * as FetchHttpClient from "effect/http/FetchHttpClient";
-import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import type * as HttpClientResponse from "effect/http/HttpClientResponse";
-import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Random from "effect/Random";
 import * as Rec from "effect/Record";
 import * as Redacted from "effect/Redacted";
-import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import type { CoverageDelta, IngestSettings } from "./ingestClient.ts";
+import { makePacer, type SendOutcome } from "./pacer.ts";
 
 /** The project of this repository in Fallow Cloud. */
 export const FALLOW_PROJECT_ID = "isagentready/isagentready";
@@ -44,67 +37,14 @@ const PUBLISHABLE_INGEST_KEY_PREFIX = "fallow_pub_k1_";
 const SERVER_INGEST_KEY_PREFIX = "fallow_srv_k1_";
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
 
-const BEACON_VERSION = "0.12.0";
-const PAYLOAD_SCHEMA_VERSION = 1;
 const DEFAULT_MIN_FLUSH_INTERVAL_MS = 30_000;
-const DEFAULT_FLUSH_TIMEOUT_MS = 5_000;
-const GZIP_MIN_BODY_LENGTH = 1_024;
-const BASE_BACKOFF_MS = 3_000;
-const MAX_BACKOFF_MS = 5 * 60 * 1_000;
-const MAX_RETRY_AFTER_MS = 30 * 60 * 1_000;
-const BUDGET_RESUME_SKEW_MS = 60_000;
-const INACTIVE_ENTITLEMENT_RECHECK_MS = 5 * 60 * 1_000;
-const MAX_BUDGET_PAUSE_MS = 35 * 24 * 60 * 60 * 1_000;
 const MAX_FILE_PATH_LENGTH = 1_024;
 const MAX_FUNCTION_NAME_LENGTH = 512;
 const ELLIPSIS = "...";
-const RETRY_AFTER_SECONDS = /^\d+(?:\.\d+)?$/;
-const NEGATIVE_NUMBER = /^-\d/;
 const DEFAULT_DENY_PATHS: ReadonlyArray<RegExp> = [/node_modules/, /\.test\./];
 
-const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-const sendLayer = Layer.merge(FetchHttpClient.layer, SecureRandom.layerWebCrypto);
-
-/**
- * Modules under `apps/api/src/` that execute only inside the main Worker `fetch` isolate.
- * Every other file in the bundle can execute in a Durable Object, Workflow, Queue consumer,
- * runner container, or Website Worker, so unhit functions there report `untracked`.
- */
-const FETCH_ONLY_PREFIXES: ReadonlyArray<string> = [
-  "apps/api/src/http/",
-  "apps/api/src/a2a/",
-  "apps/api/src/badge/",
-  "apps/api/src/discovery/",
-  "apps/api/src/favicon/",
-  "apps/api/src/mcp/",
-  "apps/api/src/monitoringWeb/",
-  "apps/api/src/pages/",
-  "apps/api/src/scanPage/",
-];
-
-/**
- * Files inside `FETCH_ONLY_PREFIXES` that either run in other isolates (Queues, Durable Objects,
- * Workflows) or hold test-lane-only routes that production cannot register. Unhit functions in
- * these files report `untracked` instead of `never_called`.
- */
-const NON_FETCH_ONLY_FILES: ReadonlySet<string> = new Set([
-  "apps/api/src/http/frame/capped.ts",
-  "apps/api/src/http/frame/inspect.ts",
-  "apps/api/src/http/frame/problem.ts",
-  "apps/api/src/favicon/faviconCache.ts",
-  "apps/api/src/favicon/faviconFetch.ts",
-  "apps/api/src/scanPage/services.ts",
-  "apps/api/src/scanPage/testSeed.ts",
-  "apps/api/src/monitoringWeb/testHooks.ts",
-]);
-
 /** The coverage settings of one API Worker deploy. */
-type ApiCoverageSettings = {
-  readonly ingestKey: string;
-  readonly commitSha: string;
-  readonly endpoint: string;
-  readonly projectId: string;
-};
+type ApiCoverageSettings = IngestSettings & { readonly commitSha: string };
 
 const isIngestKey = (key: string): boolean =>
   Str.startsWith(PUBLISHABLE_INGEST_KEY_PREFIX)(key) ||
@@ -159,31 +99,19 @@ export const apiCoverageConfig: Config.Config<ApiCoverageSettings | null> = Conf
   ),
 );
 
-const fetchOnlyPathCache = new Map<string, boolean>();
-
-const isFetchOnlyPath = (filePath: string): boolean => {
-  const cached = fetchOnlyPathCache.get(filePath);
-  if (cached !== undefined) {
-    return cached;
-  }
-  const fetchOnly =
-    !NON_FETCH_ONLY_FILES.has(filePath) &&
-    Arr.some(FETCH_ONLY_PREFIXES, (prefix) => Str.startsWith(prefix)(filePath));
-  fetchOnlyPathCache.set(filePath, fetchOnly);
-  return fetchOnly;
-};
-
 /**
- * Marks unhit functions outside the fetch-only API directories as `untracked` so shared
- * packages, Durable Objects, Workflows and Queue consumers do not produce false cold candidates.
+ * Reads the coverage settings in the Worker and in the `CoverageRelay` Durable Object. During
+ * Alchemy's plan phase, the read checks `process.env` first, so an invalid or full key never
+ * binds as a Worker secret.
  */
-const untrackNonFetchCode = (payload: CoveragePayload): CoveragePayload => ({
-  ...payload,
-  functions: Arr.map(payload.functions, (entry) =>
-    entry.hitCount === 0 && !isFetchOnlyPath(entry.filePath)
-      ? { ...entry, trackingState: "untracked" }
-      : entry,
-  ),
+export const readApiCoverageSettings: Effect.Effect<
+  ApiCoverageSettings | null,
+  Config.ConfigError
+> = Effect.gen(function* () {
+  if (!globalThis.__ALCHEMY_RUNTIME__ && !hasValidCoverageEnv(process.env)) {
+    return null;
+  }
+  return yield* apiCoverageConfig;
 });
 
 type RecordObject = Readonly<Record<string, unknown>>;
@@ -379,98 +307,31 @@ const diffIstanbul = (
   return { snapshot, pendingZeros, functions };
 };
 
-const parseRetryAfterMs = (header: string | undefined, nowMs: number): number | null => {
-  if (header === undefined) {
-    return null;
-  }
-  const trimmed = Str.trim(header);
-  if (trimmed === "") {
-    return null;
-  }
-  if (RETRY_AFTER_SECONDS.test(trimmed)) {
-    const seconds = Number(trimmed);
-    return Number.isFinite(seconds)
-      ? Math.min(Math.round(seconds * 1_000), MAX_RETRY_AFTER_MS)
-      : null;
-  }
-  if (NEGATIVE_NUMBER.test(trimmed)) {
-    return null;
-  }
-  const parsedDate = Date.parse(trimmed);
-  if (!Number.isFinite(parsedDate)) {
-    return null;
-  }
-  return Math.min(Math.max(0, parsedDate - nowMs), MAX_RETRY_AFTER_MS);
-};
-
-const parseIntHeader = (
-  response: HttpClientResponse.HttpClientResponse,
-  name: string,
-): number | null => {
-  const header = response.headers[name];
-  if (header === undefined) {
-    return null;
-  }
-  const parsed = Number.parseInt(header, 10);
-  return Number.isFinite(parsed) ? parsed : null;
-};
-
-const parsePositiveIntHeader = (
-  response: HttpClientResponse.HttpClientResponse,
-  name: string,
-): number | null => {
-  const parsed = parseIntHeader(response, name);
-  return parsed !== null && parsed > 0 ? parsed : null;
-};
-
-const hasZeroRuntimeAllowance = (response: HttpClientResponse.HttpClientResponse): boolean =>
-  parseIntHeader(response, "x-ingest-budget-limit") === 0 &&
-  parseIntHeader(response, "x-ingest-budget-payload-limit") === 0;
-
-const backoffMs = (attempt: number): number => {
-  const base = Math.min(BASE_BACKOFF_MS * 2 ** attempt, MAX_BACKOFF_MS);
-  const jitter = Effect.runSync(Random.next) * base * 0.5;
-  return Math.min(Math.round(base + jitter), MAX_BACKOFF_MS);
-};
-
-const gzipBody = (plain: string): Effect.Effect<Uint8Array<ArrayBuffer> | null> => {
-  if (typeof CompressionStream === "undefined" || plain.length < GZIP_MIN_BODY_LENGTH) {
-    return Effect.succeed(null);
-  }
-  return Effect.tryPromise(() => {
-    const stream = new Blob([plain]).stream().pipeThrough(new CompressionStream("gzip"));
-    return new Response(stream).arrayBuffer().then((buffer) => new Uint8Array(buffer));
-  }).pipe(Effect.orElseSucceed(() => null));
-};
-
-const refusesGzip = (response: HttpClientResponse.HttpClientResponse): Effect.Effect<boolean> => {
-  if (response.status === 415) {
-    return Effect.succeed(true);
-  }
-  if (response.status !== 400) {
-    return Effect.succeed(false);
-  }
-  return response.json.pipe(
-    Effect.map((body) => !(isRecord(body) && body["code"] === "validation_error")),
-    Effect.orElseSucceed(() => true),
-  );
+/** A delta and the id that each delivery of it carries. */
+type UnconfirmedDelta = {
+  readonly id: string;
+  readonly createdAtMs: number;
+  readonly delta: DeltaSnapshot;
 };
 
 /** Registers a background flush promise with workerd's `ctx.waitUntil`. */
 type ScheduleBackground = (promise: Promise<unknown>) => void;
 
+/** Gives one coverage delta to its receiver. A failure is an outcome, never an error. */
+export type DeliverCoverage = (delta: CoverageDelta) => Effect.Effect<SendOutcome>;
+
 /** Isolate-scoped API Worker coverage controls. All methods are no-ops without settings. */
 type ApiCoverage = {
-  readonly recordRequest: (schedule: ScheduleBackground) => void;
-  readonly flush: (schedule: ScheduleBackground) => void;
+  readonly recordRequest: (schedule: ScheduleBackground, deliver: DeliverCoverage) => void;
+  readonly flush: (schedule: ScheduleBackground, deliver: DeliverCoverage) => void;
   readonly stop: () => void;
 };
 
 /** Optional overrides for tests. */
-type ApiCoverageOptions = Pick<
-  CloudflareBeaconConfig,
-  "minFlushIntervalMs" | "flushTimeoutMs" | "sampleRate"
->;
+type ApiCoverageOptions = {
+  readonly minFlushIntervalMs?: number;
+  readonly sampleRate?: number;
+};
 
 const NOOP_COVERAGE: ApiCoverage = {
   recordRequest: () => {},
@@ -483,7 +344,7 @@ const currentNowMs = (): number => Effect.runSync(Clock.currentTimeMillis);
 const isSampledIn = (sampleRate: number): boolean =>
   sampleRate >= 1 || (sampleRate > 0 && Effect.runSync(Random.next) < sampleRate);
 
-/** Creates the isolate-scoped Cloudflare coverage beacon for `api-worker`, or a no-op without settings. */
+/** Creates the isolate-scoped coverage controls of `api-worker`, or a no-op without settings. */
 export const makeApiCoverage = (
   settings: ApiCoverageSettings | null,
   options?: ApiCoverageOptions,
@@ -491,171 +352,62 @@ export const makeApiCoverage = (
   if (settings === null) {
     return NOOP_COVERAGE;
   }
-  const configuredMinFlushIntervalMs = Math.max(
-    0,
-    options?.minFlushIntervalMs ?? DEFAULT_MIN_FLUSH_INTERVAL_MS,
+  const pacer = makePacer(
+    Math.max(0, options?.minFlushIntervalMs ?? DEFAULT_MIN_FLUSH_INTERVAL_MS),
   );
-  const flushTimeoutMs = Math.max(1, options?.flushTimeoutMs ?? DEFAULT_FLUSH_TIMEOUT_MS);
   const sampleRate = options?.sampleRate ?? 1;
 
-  let stopped = false;
   let mismatchReported = false;
-  let gzipRefused = false;
-  let lastFlushAt: number | null = null;
-  let serverMinFlushIntervalMs = 0;
-  let retryAfterUntil = 0;
-  let retryCount = 0;
   let inFlight: Promise<void> | null = null;
   let queuedFlush: Promise<void> | null = null;
   let activeFiber: Fiber.Fiber<void> | null = null;
   let acknowledgedHits = new Map<string, number>();
   const acknowledgedZeros = new Set<string>();
-
-  const effectiveMinFlushIntervalMs = (): number =>
-    Math.max(configuredMinFlushIntervalMs, serverMinFlushIntervalMs);
-
-  const postBody = (
-    body: string | Uint8Array<ArrayBuffer>,
-  ): Effect.Effect<HttpClientResponse.HttpClientResponse | null, never, HttpClient.HttpClient> =>
-    Effect.gen(function* () {
-      const client = yield* HttpClient.HttpClient;
-      const base = HttpClientRequest.post(`${settings.endpoint}/v1/ingest`).pipe(
-        HttpClientRequest.setHeaders({
-          Authorization: `Bearer ${settings.ingestKey}`,
-          "x-fallow-beacon-version": BEACON_VERSION,
-        }),
-      );
-      const request =
-        typeof body === "string"
-          ? HttpClientRequest.bodyText(base, body, "application/json")
-          : HttpClientRequest.bodyUint8Array(base, body, "application/json").pipe(
-              HttpClientRequest.setHeader("Content-Encoding", "gzip"),
-            );
-      return yield* client.execute(request);
-    }).pipe(Effect.orElseSucceed(() => null));
+  /**
+   * The delta of the last delivery without a confirmation. The next delivery sends it again with
+   * the same id, so a receiver that took it already drops the copy. Later hits wait for the
+   * delta after it.
+   */
+  let unconfirmed: UnconfirmedDelta | null = null;
 
   const commitDelta = (delta: DeltaSnapshot): void => {
     acknowledgedHits = delta.snapshot;
     for (const key of delta.pendingZeros) {
       acknowledgedZeros.add(key);
     }
-    retryCount = 0;
   };
 
-  const applyBackoff = (nowMs: number): void => {
-    retryAfterUntil = nowMs + backoffMs(retryCount);
-    retryCount += 1;
+  const deliverDelta = (pending: UnconfirmedDelta, deliver: DeliverCoverage): Effect.Effect<void> =>
+    deliver({
+      deltaId: pending.id,
+      createdAtMs: pending.createdAtMs,
+      commitSha: settings.commitSha,
+      functions: pending.delta.functions,
+    }).pipe(
+      Effect.flatMap((outcome) =>
+        Effect.map(Clock.currentTimeMillis, (nowMs) => {
+          if (!pacer.isStopped() && pacer.apply(outcome, nowMs)) {
+            commitDelta(pending.delta);
+            if (unconfirmed === pending) {
+              unconfirmed = null;
+            }
+          }
+        }),
+      ),
+    );
+
+  const nextDelta = (rawCoverage: RecordObject, nowMs: number): UnconfirmedDelta | null => {
+    const delta = diffIstanbul(
+      acknowledgedHits,
+      acknowledgedZeros,
+      extractIstanbulEntries(rawCoverage),
+    );
+    return delta.functions.length === 0
+      ? null
+      : { id: SecureRandom.uuidV4Unsafe(), createdAtMs: nowMs, delta };
   };
 
-  const applyBudgetPause = (
-    response: HttpClientResponse.HttpClientResponse,
-    nowMs: number,
-  ): void => {
-    const resetAt = parsePositiveIntHeader(response, "x-ingest-budget-reset");
-    if (resetAt === null) {
-      stopped = true;
-      return;
-    }
-    const resetResumeAt = resetAt * 1_000 + BUDGET_RESUME_SKEW_MS;
-    const maxPause = hasZeroRuntimeAllowance(response)
-      ? INACTIVE_ENTITLEMENT_RECHECK_MS
-      : MAX_BUDGET_PAUSE_MS;
-    retryAfterUntil = Math.max(retryAfterUntil, Math.min(resetResumeAt, nowMs + maxPause));
-  };
-
-  const applyRateLimit = (response: HttpClientResponse.HttpClientResponse, nowMs: number): void => {
-    const retryAfterMs = parseRetryAfterMs(response.headers["retry-after"], nowMs);
-    if (retryAfterMs !== null) {
-      retryCount = 0;
-      retryAfterUntil = nowMs + retryAfterMs;
-      return;
-    }
-    applyBackoff(nowMs);
-  };
-
-  const applyErrorStatus = (
-    response: HttpClientResponse.HttpClientResponse,
-    delta: DeltaSnapshot,
-    nowMs: number,
-  ): void => {
-    if (response.status === 401 || response.status === 403) {
-      stopped = true;
-      return;
-    }
-    if (response.status === 402) {
-      applyBudgetPause(response, nowMs);
-      return;
-    }
-    if (response.status === 429) {
-      applyRateLimit(response, nowMs);
-      return;
-    }
-    if (response.status >= 400 && response.status < 500 && response.status !== 408) {
-      // Drop permanently rejected payloads (such as 413 oversized) so later deltas can send.
-      commitDelta(delta);
-      return;
-    }
-    applyBackoff(nowMs);
-  };
-
-  const applyResponse = (
-    response: HttpClientResponse.HttpClientResponse | null,
-    delta: DeltaSnapshot,
-    nowMs: number,
-  ): void => {
-    if (response === null) {
-      applyBackoff(nowMs);
-      return;
-    }
-    const advertisedInterval = parsePositiveIntHeader(response, "x-ingest-min-flush-interval-ms");
-    if (advertisedInterval !== null) {
-      serverMinFlushIntervalMs = Math.max(serverMinFlushIntervalMs, advertisedInterval);
-    }
-    if (response.status >= 200 && response.status < 300) {
-      commitDelta(delta);
-      retryAfterUntil = 0;
-      return;
-    }
-    applyErrorStatus(response, delta, nowMs);
-  };
-
-  const sendDelta = (delta: DeltaSnapshot, startedAtMs: number): Effect.Effect<void> =>
-    Effect.gen(function* () {
-      const payloadId = yield* (yield* SecureRandom.SecureRandom).uuidV4();
-      const payload = untrackNonFetchCode({
-        payloadId,
-        projectId: settings.projectId,
-        environment: "production",
-        runtimeSurface: "api-worker",
-        commitSha: settings.commitSha,
-        timestamp: DateTime.formatIso(DateTime.makeUnsafe(startedAtMs)),
-        functions: delta.functions,
-        coverageSource: "istanbul",
-        coverageOrigin: "production",
-      });
-      const encoded = yield* encodeJson({ v: PAYLOAD_SCHEMA_VERSION, batch: [payload] }).pipe(
-        Effect.option,
-      );
-      if (Option.isNone(encoded)) {
-        return;
-      }
-      const plain = encoded.value;
-      const compressed = gzipRefused ? null : yield* gzipBody(plain);
-      const outcome = yield* Effect.gen(function* () {
-        let response = yield* postBody(compressed ?? plain);
-        if (compressed !== null && response !== null && (yield* refusesGzip(response))) {
-          gzipRefused = true;
-          response = yield* postBody(plain);
-        }
-        return response;
-      }).pipe(Effect.timeoutOption(Duration.millis(flushTimeoutMs)));
-      if (!stopped) {
-        const responseNowMs = yield* Clock.currentTimeMillis;
-        applyResponse(Option.getOrNull(outcome), delta, responseNowMs);
-      }
-    }).pipe(Effect.provide(sendLayer), Effect.ignore);
-
-  const startFlush = (nowMs: number): Promise<void> | null => {
+  const startFlush = (nowMs: number, deliver: DeliverCoverage): Promise<void> | null => {
     const rawCoverage: unknown = Reflect.get(globalThis, "__coverage__");
     if (!isIstanbulMap(rawCoverage)) {
       if (!mismatchReported) {
@@ -666,16 +418,13 @@ export const makeApiCoverage = (
       }
       return null;
     }
-    const delta = diffIstanbul(
-      acknowledgedHits,
-      acknowledgedZeros,
-      extractIstanbulEntries(rawCoverage),
-    );
-    if (delta.functions.length === 0) {
+    const pending = unconfirmed ?? nextDelta(rawCoverage, nowMs);
+    if (pending === null) {
       return null;
     }
-    lastFlushAt = nowMs;
-    const fiber = Effect.runFork(sendDelta(delta, nowMs));
+    unconfirmed = pending;
+    pacer.markSent(nowMs);
+    const fiber = Effect.runFork(deliverDelta(pending, deliver));
     activeFiber = fiber;
     const run = Effect.runPromise(Fiber.await(fiber)).then(() => {
       if (activeFiber === fiber) {
@@ -689,7 +438,7 @@ export const makeApiCoverage = (
     return run;
   };
 
-  const queueFollowUpFlush = (current: Promise<void>): Promise<void> => {
+  const queueFollowUpFlush = (current: Promise<void>, deliver: DeliverCoverage): Promise<void> => {
     if (queuedFlush !== null) {
       return queuedFlush;
     }
@@ -697,58 +446,55 @@ export const makeApiCoverage = (
       if (queuedFlush === chained) {
         queuedFlush = null;
       }
-      if (stopped) {
+      if (pacer.isStopped()) {
         return;
       }
       const nextNowMs = currentNowMs();
-      if (nextNowMs < retryAfterUntil) {
+      if (nextNowMs < pacer.nextSendAt({ respectInterval: false })) {
         return;
       }
-      return startFlush(nextNowMs) ?? undefined;
+      return startFlush(nextNowMs, deliver) ?? undefined;
     });
     queuedFlush = chained;
     return chained;
   };
 
   return {
-    recordRequest: (schedule) => {
-      if (stopped || inFlight !== null) {
+    recordRequest: (schedule, deliver) => {
+      if (pacer.isStopped() || inFlight !== null) {
         return;
       }
       if (!isSampledIn(sampleRate)) {
         return;
       }
       const nowMs = currentNowMs();
-      if (nowMs < retryAfterUntil) {
+      if (nowMs < pacer.nextSendAt({ respectInterval: true })) {
         return;
       }
-      if (lastFlushAt !== null && nowMs - lastFlushAt < effectiveMinFlushIntervalMs()) {
-        return;
-      }
-      const run = startFlush(nowMs);
+      const run = startFlush(nowMs, deliver);
       if (run !== null) {
         schedule(run);
       }
     },
-    flush: (schedule) => {
-      if (stopped) {
+    flush: (schedule, deliver) => {
+      if (pacer.isStopped()) {
         return;
       }
       const nowMs = currentNowMs();
-      if (nowMs < retryAfterUntil) {
+      if (nowMs < pacer.nextSendAt({ respectInterval: false })) {
         return;
       }
       if (inFlight !== null) {
-        schedule(queueFollowUpFlush(inFlight));
+        schedule(queueFollowUpFlush(inFlight, deliver));
         return;
       }
-      const run = startFlush(nowMs);
+      const run = startFlush(nowMs, deliver);
       if (run !== null) {
         schedule(run);
       }
     },
     stop: () => {
-      stopped = true;
+      pacer.stop();
       const fiber = activeFiber;
       activeFiber = null;
       inFlight = null;
