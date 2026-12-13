@@ -1,13 +1,12 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest";
 import type { InspectorApi, V8CpuProfile } from "@fallow-cli/beacon/profiler";
-import { istanbulPlugin } from "@isagentready/coverage-instrument";
+import { fallowCoveragePlugin } from "@fallow-cli/beacon/coverage-plugin";
+import { loadSourceMapRemap } from "@fallow-cli/beacon/source-map-remap";
 import * as Arr from "effect/Array";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import * as Layer from "effect/Layer";
-import * as Path from "effect/Path";
-import * as PlatformError from "effect/PlatformError";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
@@ -17,10 +16,8 @@ import {
   coverageBeacon,
   coverageContainerSettings,
   coverageSettings,
-  createSourceMapRemapper,
   FALLOW_PROJECT_ID,
-  loadDirectorySourceMaps,
-  normalizeSourcePath,
+  inventoryRemap,
   runnerCoverage,
 } from "../src/fallowCloud/runnerCoverage.ts";
 
@@ -55,25 +52,6 @@ const recordFetch = (): Array<Sent> => {
 /** A `fetch` that never answers, as a Fallow Cloud that does not respond. */
 const hangingFetch = (): Promise<Response> => Effect.runPromise(Effect.never);
 
-/** Replaces `fetch`, records each request, and responds after `delay` while calling `onAck`. */
-const recordDelayedFetch = (delay: Duration.Input, onAck: () => void): Array<Sent> => {
-  const sent: Array<Sent> = [];
-  vi.stubGlobal("fetch", (input: string, init: RequestInit): Promise<Response> => {
-    const bytes = bodyBytes(init.body);
-    const gzip = new Headers(init.headers).get("content-encoding") === "gzip";
-    sent.push({ url: input, body: (gzip ? gunzipSync(bytes) : bytes).toString() });
-    return Effect.runPromise(
-      Effect.sleep(delay).pipe(
-        Effect.map(() => {
-          onAck();
-          return new Response(null, { status: 202 });
-        }),
-      ),
-    );
-  });
-  return sent;
-};
-
 let loads = 0;
 
 /**
@@ -83,7 +61,7 @@ let loads = 0;
 const loadModuleAt = (path: string) =>
   Effect.gen(function* () {
     const result = yield* Effect.promise(() =>
-      istanbulPlugin("/repo").transform.handler(
+      fallowCoveragePlugin({ root: "/repo" }).transform.handler(
         "export const counted = () => 1;\nexport const unused = () => 2;\n",
         `/repo/${path}`,
       ),
@@ -194,23 +172,18 @@ describe("coverageSettings", () => {
   });
 });
 
-describe("normalizeSourcePath", () => {
-  it("normalizes repository paths and node_modules paths and drops unknown paths", () => {
-    expect(normalizeSourcePath("../packages/scanner/src/utf8.ts")).toBe(
-      "packages/scanner/src/utf8.ts",
+/** A temporary bundle directory with the given files, removed when the scope closes. */
+const bundleDir = (files: Record<string, string>) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "runner-coverage-" }),
     );
-    expect(
-      normalizeSourcePath("../../../../../../../Users/dev/work/apps/scan-runner/src/runtime.ts"),
-    ).toBe("apps/scan-runner/src/runtime.ts");
-    expect(normalizeSourcePath("C:\\repo\\lib\\coverage-instrument\\src\\IstanbulPlugin.ts")).toBe(
-      "lib/coverage-instrument/src/IstanbulPlugin.ts",
-    );
-    expect(
-      normalizeSourcePath("../node_modules/.pnpm/effect@4.0.0/node_modules/effect/dist/Effect.js"),
-    ).toBe("node_modules/effect/dist/Effect.js");
-    expect(normalizeSourcePath("/tmp/unrelated/script.js")).toBeNull();
+    for (const [name, content] of Rec.toEntries(files)) {
+      yield* fs.writeFileString(`${dir}/${name}`, content);
+    }
+    return dir;
   });
-});
 
 /** A minimal V3 source map that maps line 1, col 0 of a bundle to line 10, col 4 of `source`. */
 const singleEntryMapJson = (source: string): string =>
@@ -220,69 +193,23 @@ const singleEntryMapJson = (source: string): string =>
 const inlineMapComment = (source: string): string =>
   `//# sourceMappingURL=data:application/json;charset=utf-8;base64,${Buffer.from(singleEntryMapJson(source), "utf8").toString("base64")}`;
 
-const memoryFs = (directory: string, files: Record<string, string>) =>
-  Layer.merge(
-    FileSystem.layerNoop({
-      readDirectory: (path) => Effect.succeed(path === directory ? Rec.keys(files) : []),
-      readFileString: (path) => {
-        const prefix = `${directory}/`;
-        const name = Str.startsWith(prefix)(path) ? Str.slice(prefix.length)(path) : path;
-        const content = files[name];
-        return content === undefined
-          ? Effect.fail(
-              PlatformError.systemError({
-                _tag: "NotFound",
-                module: "FileSystem",
-                method: "readFileString",
-                pathOrDescriptor: path,
-              }),
-            )
-          : Effect.succeed(content);
-      },
-      realPath: (path) => Effect.succeed(path),
-    }),
-    Path.layer,
-  );
-
-describe("createSourceMapRemapper", () => {
-  it.live("remaps from a sibling .map file or an inline base64 source map", () =>
-    Effect.gen(function* () {
-      const dir = "/app";
-      const maps = yield* loadDirectorySourceMaps(dir).pipe(
-        Effect.provide(
-          memoryFs(dir, {
-            "sibling.mjs": "export const x = 1;\n",
-            "sibling.mjs.map": singleEntryMapJson(
-              "../../../../Users/build/repo/packages/scanner/src/utf8.ts",
-            ),
-            "inline.mjs": `export const y = 2;\n${inlineMapComment("../apps/scan-runner/src/runtime.ts")}\n`,
-            "crlf.mjs": `export const w = 4;\r\n${inlineMapComment("../apps/scan-runner/src/runtime.ts")}\r\n\r\n`,
-            "literal.mjs": `export const example = "${inlineMapComment("../apps/scan-runner/src/runtime.ts")}";\n`,
-            "unknown.mjs": `export const z = 3;\n${inlineMapComment("/private/machine/only.ts")}\n`,
-          }),
-        ),
-      );
-
-      const remap = createSourceMapRemapper(maps);
-      expect(remap("/app/sibling.mjs", 1, 0)).toEqual({
-        filePath: "packages/scanner/src/utf8.ts",
-        line: 10,
-        column: 4,
-      });
-      expect(remap("/app/inline.mjs", 1, 0)).toEqual({
-        filePath: "apps/scan-runner/src/runtime.ts",
-        line: 10,
-        column: 4,
-      });
-      expect(remap("/app/crlf.mjs", 1, 0)).toEqual({
-        filePath: "apps/scan-runner/src/runtime.ts",
-        line: 10,
-        column: 4,
-      });
-      expect(remap("/app/literal.mjs", 1, 0)).toBeNull();
-      expect(remap("/app/unknown.mjs", 1, 0)).toBeNull();
-      expect(remap("/app/missing.mjs", 1, 0)).toBeNull();
-    }),
+describe("inventoryRemap", () => {
+  it.effect(
+    "keeps a repository or dependency path and drops a path that the inventory cannot join",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* bundleDir({
+          "shared.mjs": `export const x = 1;\n${inlineMapComment("../../packages/scanner/src/utf8.ts")}\n`,
+          "own.mjs": `export const y = 2;\n${inlineMapComment("../src/scan/instances.ts")}\n`,
+          "dependency.mjs": `export const z = 3;\n${inlineMapComment("../node_modules/effect/dist/Effect.js")}\n`,
+        });
+        const remap = inventoryRemap(yield* Effect.promise(() => loadSourceMapRemap(dir)));
+        expect(remap(`${dir}/shared.mjs`, 1, 0)?.filePath).toBe("packages/scanner/src/utf8.ts");
+        expect(remap(`${dir}/dependency.mjs`, 1, 0)?.filePath).toBe(
+          "node_modules/effect/dist/Effect.js",
+        );
+        expect(remap(`${dir}/own.mjs`, 1, 0)).toBeNull();
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
 
@@ -304,7 +231,7 @@ describe("coverageContainerSettings", () => {
     });
     expect(settings.env).toEqual({ FALLOW_INGEST_KEY: TEST_INGEST_KEY, FALLOW_COMMIT_SHA: SHA });
     expect(Arr.map(settings.build?.input.plugins ?? [], (plugin) => plugin.name)).toEqual([
-      "isagentready:istanbul",
+      "fallow-coverage",
     ]);
     expect(settings.build?.output).toBeUndefined();
     expect(
@@ -411,6 +338,23 @@ describe("runnerCoverage", () => {
     }),
   );
 
+  it.live("sends to the default ingest endpoint when the deploy sets none", () =>
+    Effect.gen(function* () {
+      const sent = recordFetch();
+      const counted = yield* loadCountedModule;
+      const coverage = runnerCoverage(
+        coverageSettings({ FALLOW_INGEST_KEY: TEST_INGEST_KEY, FALLOW_COMMIT_SHA: SHA }),
+        "tool-runner",
+      );
+      yield* coverage.start;
+      counted();
+      yield* coverage.flush;
+      expect(Arr.map(sent, (request) => request.url)).toEqual([
+        "https://api.fallow.cloud/v1/ingest",
+      ]);
+    }),
+  );
+
   it.live("sends the function counts at a flush, with the SHA and no page data", () =>
     Effect.gen(function* () {
       const sent = recordFetch();
@@ -482,7 +426,10 @@ describe("runnerCoverage", () => {
   it.live("captures and remaps a manual CPU profile window for server-ingest keys", () =>
     Effect.gen(function* () {
       const sent = recordFetch();
-      const dir = "/app";
+      // A map source is relative to the directory where the deploy runs the bundler.
+      const dir = yield* bundleDir({
+        "index.mjs": `export const decodeUtf8 = () => 1;\n${inlineMapComment("../packages/scanner/src/utf8.ts")}\n`,
+      });
       const bundlePath = `${dir}/index.mjs`;
       const profile: V8CpuProfile = {
         nodes: [
@@ -518,13 +465,7 @@ describe("runnerCoverage", () => {
       });
       yield* Effect.ensuring(
         Effect.gen(function* () {
-          yield* coverage.start.pipe(
-            Effect.provide(
-              memoryFs(dir, {
-                "index.mjs": `export const decodeUtf8 = () => 1;\n${inlineMapComment("../../../../Users/build/repo/packages/scanner/src/utf8.ts")}\n`,
-              }),
-            ),
-          );
+          yield* coverage.start;
           yield* coverage.beginWindow;
           yield* coverage.flush;
         }),
@@ -541,105 +482,9 @@ describe("runnerCoverage", () => {
       expect(body).toContain('"lineNumber":10');
       expect(body).toContain('"runtimeSurface":"scan-runner"');
       expect(body).not.toContain(TEST_SERVER_INGEST_KEY);
-      expect(body).not.toContain("/Users/build/");
+      expect(body).not.toContain(dir);
       expect(body).not.toContain(bundlePath);
-    }),
-  );
-
-  it.live(
-    "loads a slow cold-start source map before capture and preserves the upload budget on flush",
-    () =>
-      Effect.gen(function* () {
-        const events: Array<string> = [];
-        const sent = recordDelayedFetch("850 millis", () => {
-          events.push("upload_ack");
-        });
-        const dir = "/app";
-        const bundlePath = `${dir}/index.mjs`;
-        const profile: V8CpuProfile = {
-          nodes: [
-            {
-              id: 1,
-              callFrame: { functionName: "(root)", url: "", lineNumber: -1, columnNumber: -1 },
-              children: [2],
-            },
-            {
-              id: 2,
-              callFrame: {
-                functionName: "decodeUtf8",
-                url: `file://${bundlePath}`,
-                lineNumber: 0,
-                columnNumber: 0,
-              },
-              hitCount: 5,
-            },
-          ],
-          samples: [2, 2, 2, 2, 2],
-          startTime: 0,
-          endTime: 5000,
-        };
-        const inspector = fakeInspector(profile, (method) => {
-          if (method === "Profiler.start" || method === "Profiler.stop") {
-            events.push(method);
-          }
-        });
-        const slowFs = Layer.merge(
-          FileSystem.layerNoop({
-            readDirectory: (path) => Effect.succeed(path === dir ? ["index.mjs"] : []),
-            readFileString: (path) =>
-              path === bundlePath
-                ? Effect.sleep("1350 millis").pipe(
-                    Effect.tap(() => Effect.sync(() => events.push("map_loaded"))),
-                    Effect.as(
-                      `export const decodeUtf8 = () => 1;\n${inlineMapComment("../../../../Users/build/repo/packages/scanner/src/utf8.ts")}\n`,
-                    ),
-                  )
-                : Effect.fail(
-                    PlatformError.systemError({
-                      _tag: "NotFound",
-                      module: "FileSystem",
-                      method: "readFileString",
-                      pathOrDescriptor: path,
-                    }),
-                  ),
-            realPath: (path) => Effect.succeed(path),
-          }),
-          Path.layer,
-        );
-        const coverage = runnerCoverage(serverSettings, "scan-runner", {
-          inspectorApi: inspector.api,
-          sourceMapDir: dir,
-        });
-        const flushElapsed = yield* Effect.ensuring(
-          Effect.gen(function* () {
-            yield* coverage.start.pipe(Effect.provide(slowFs));
-            yield* coverage.beginWindow;
-            yield* Effect.sleep("15 millis");
-            events.push("work_done");
-            const [elapsed] = yield* Effect.timed(coverage.flush);
-            events.push("flush_done");
-            return elapsed;
-          }),
-          coverage.stop,
-        );
-        // Maps load before capture, capture stops immediately after work, and the 850 ms upload finishes inside the 2 s cap.
-        expect(events).toEqual([
-          "map_loaded",
-          "Profiler.start",
-          "work_done",
-          "Profiler.stop",
-          "upload_ack",
-          "flush_done",
-        ]);
-        expect(Duration.toMillis(flushElapsed)).toBeLessThan(1_800);
-        const cpuRequests = Arr.filter(sent, (request) =>
-          Str.includes('"cpuProfile"')(request.body),
-        );
-        expect(cpuRequests.length).toBe(1);
-        const body = cpuRequests[0]?.body ?? "";
-        expect(body).toContain('"filePath":"packages/scanner/src/utf8.ts"');
-        expect(body).not.toContain(bundlePath);
-      }),
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.live("keeps a manual CPU profile window open past 60 s and closes it at 200 s", () =>

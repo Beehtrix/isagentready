@@ -2,7 +2,7 @@
  * The API Worker bundle through Alchemy's Cloudflare `WorkerBundle` with and without Fallow Cloud
  * coverage. The file deploys no stack.
  *
- * Verifies that enabling `istanbulPlugin` on the real Effect Worker virtual entry:
+ * Verifies that enabling `fallowCoveragePlugin` on the real Effect Worker virtual entry:
  * - Keeps `ApiRuntime-*.js` behind a dynamic `import()` from `worker.js` (issue #242).
  * - Dead-code-eliminates `workerCoverage.ts` via `__ALCHEMY_RUNTIME__` so workerd never imports
  *   or runs deploy-time coverage build logic or `oxc-coverage-instrument`.

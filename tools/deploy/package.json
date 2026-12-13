@@ -4,7 +4,7 @@
   "type": "module",
   "dependencies": {
     "@effect/platform-node": "catalog:",
-    "@isagentready/coverage-instrument": "workspace:*",
+    "@fallow-cli/beacon": "0.14.0",
     "effect": "catalog:",
     "oxc-parser": "0.161.0"
   }

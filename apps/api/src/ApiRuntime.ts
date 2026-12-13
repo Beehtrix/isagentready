@@ -2,6 +2,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import { Scanning } from "@isagentready/db/Scanning";
 import { SCAN_RUNNER_SLOTS } from "@isagentready/scan-runner";
 import { AUDIT_RUNNER_MAX_INSTANCES } from "@isagentready/scan-runner/audit";
+import type { CloudflareBeacon, CloudflareExecutionContext } from "@fallow-cli/beacon/cloudflare";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Config from "effect/Config";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -79,8 +80,12 @@ import {
 import { siteAuditTestConfig, testRoutesConfig } from "./config/testLane.ts";
 import { ToolQuotaLimits } from "./tools/quota.ts";
 import { searchIndexing } from "./config/indexing.ts";
-import { makeApiCoverage, readApiCoverageSettings } from "./fallowCloud/apiCoverage.ts";
-import { CoverageRelay, CoverageRelayLive, relayDelivery } from "./CoverageRelay.ts";
+import { apiCoverageBeacon, readApiCoverageSettings } from "./config/apiCoverage.ts";
+import {
+  FallowCoverageRelay,
+  FallowCoverageRelayLive,
+  relayNamespace,
+} from "./FallowCoverageRelay.ts";
 import { indexedResponse } from "./http/frame/indexed.ts";
 import { RequestLimits, requestLimits } from "./http/frame/rateLimit.ts";
 import { ToolRunLeaseLive } from "./ToolRunLease.ts";
@@ -198,7 +203,7 @@ const workerServices = (
     Layer.provideMerge(ScanQuotaCounterLive),
     Layer.provideMerge(ScanAdmissionQueueLive),
     Layer.provideMerge(RenderGateLive),
-    Layer.provideMerge(CoverageRelayLive),
+    Layer.provideMerge(FallowCoverageRelayLive),
     Layer.provideMerge(Cloudflare.Workers.BrowserBinding),
     Layer.provideMerge(Cloudflare.D1.QueryDatabaseBinding),
     Layer.provideMerge(Cloudflare.R2.ReadWriteBucketBinding),
@@ -242,7 +247,7 @@ export const apiRuntime = Effect.gen(function* () {
   const toolLimits = yield* toolRunLimits;
   const quotaLimits = yield* toolQuotaLimits;
   const testRoutes = yield* testRoutesConfig;
-  const coverage = makeApiCoverage(yield* readApiCoverageSettings);
+  const coverageSettings = yield* readApiCoverageSettings;
   // Each stage except production marks each response for search engines (`config/indexing.ts`).
   const indexed = indexedResponse(
     searchIndexing(
@@ -251,18 +256,23 @@ export const apiRuntime = Effect.gen(function* () {
   );
   return yield* Effect.gen(function* () {
     const bindings = yield* bindScanStorage;
-    const coverageRelays = yield* CoverageRelay;
+    // Binds the relay namespace. The beacon uses its native binding (`FallowCoverageRelay.ts`).
+    yield* FallowCoverageRelay;
+    const beacon = apiCoverageBeacon(coverageSettings, yield* relayNamespace);
+    /** Runs one beacon call and gives its network work to `waitUntil`. */
     const scheduleCoverage = (
-      drive: typeof coverage.flush,
+      drive: (active: CloudflareBeacon, context: CloudflareExecutionContext) => void,
     ): Effect.Effect<void, never, RuntimeContext> =>
-      Effect.flatMap(Effect.context<RuntimeContext>(), (context) => {
+      Effect.suspend(() => {
+        if (beacon === null) {
+          return Effect.void;
+        }
         const pending: Array<Promise<unknown>> = [];
-        drive(
-          (promise) => {
+        drive(beacon, {
+          waitUntil: (promise) => {
             pending.push(promise);
           },
-          relayDelivery(coverageRelays, context),
-        );
+        });
         return pending.length === 0
           ? Effect.void
           : Cloudflare.waitUntil(
@@ -273,8 +283,11 @@ export const apiRuntime = Effect.gen(function* () {
               ),
             ).pipe(Effect.catchDefect(() => Effect.void));
       });
-    const recordCoverage = scheduleCoverage(coverage.recordRequest);
-    const flushCoverage = scheduleCoverage(coverage.flush);
+    const recordCoverage = scheduleCoverage((active, context) => active.recordRequest(context));
+    const flushCoverage = scheduleCoverage((active, context) => {
+      // `flush` gives its own work to `waitUntil`, so the returned promise is not needed.
+      void active.flush(context);
+    });
     const services = Layer.merge(
       apiServicesLayer(bindings, yield* bindScanWorkflow),
       reportMailerLayer(yield* LeadMailOutbox),

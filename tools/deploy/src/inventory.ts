@@ -4,7 +4,8 @@
  *
  * The runner containers and the API Worker send runtime coverage. An inventory of the whole
  * repository makes Fallow Cloud count Website Worker functions, tests and tools as unused. So the
- * inventory holds only the files that `istanbulPlugin` instruments in a runner or API Worker bundle:
+ * inventory holds only the files that `fallowCoveragePlugin` instruments in a runner or API Worker
+ * bundle:
  *
  * 1. The entries are the modules of `apps/scan-runner/src/` and `apps/api/src/worker.ts` that
  *    `alchemy.run.ts` imports. Deploy-time-only modules (`apps/api/src/ReplayDocuments.ts`,
@@ -29,7 +30,7 @@
  * An import that the script cannot resolve stops the upload: an inventory with a gap would show
  * runner functions as untracked. The deploy continues (`main.ts`).
  */
-import { instrumentsPath } from "@isagentready/coverage-instrument";
+import { instrumentsPath } from "@fallow-cli/beacon/coverage-plugin";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -574,6 +575,6 @@ export const inventoryScope = (
   parse: Parse,
 ): Effect.Effect<InventoryScope, DeployError> =>
   Effect.map(coveredModules(parse, tracked.files, read), (modules) => {
-    const files = Arr.filter(modules, instrumentsPath);
+    const files = Arr.filter(modules, (path) => instrumentsPath(path, {}));
     return { files, excludes: excludeGlobs(tracked.files, files, tracked.submodules) };
   });
