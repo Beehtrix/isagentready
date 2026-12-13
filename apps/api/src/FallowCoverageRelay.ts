@@ -4,6 +4,7 @@ import { FallowCoverageRelay as BeaconRelay } from "@fallow-cli/beacon/cloudflar
 import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import { gatedCoverageRelay, readApiCoverageSettings } from "./config/apiCoverage.ts";
 
 /**
  * The one sender of API Worker coverage to Fallow Cloud: the `FallowCoverageRelay` class of
@@ -19,20 +20,24 @@ export class FallowCoverageRelay extends Cloudflare.DurableObject<
 const BAD_REQUEST = HttpServerResponse.empty({ status: 400 });
 
 export const FallowCoverageRelayLive = FallowCoverageRelay.make(
-  Effect.succeed(
-    Effect.gen(function* () {
-      const { raw } = yield* Cloudflare.DurableObjectState;
-      const relay = new BeaconRelay(raw);
-      return {
-        fetch: Effect.flatMap(HttpServerRequest.HttpServerRequest, HttpServerRequest.toWeb).pipe(
-          Effect.flatMap((request) => Effect.promise(() => relay.fetch(request))),
-          Effect.map(HttpServerResponse.fromWeb),
-          // Only the conversion of the request can fail: the beacon class answers every request.
-          Effect.orElseSucceed(() => BAD_REQUEST),
-        ),
-        alarm: () => Effect.promise(() => relay.alarm()),
-      };
-    }),
+  // The Worker init reads the same settings and fails on a bad value. Here a bad value turns
+  // coverage off.
+  Effect.map(
+    Effect.orElseSucceed(readApiCoverageSettings, () => null),
+    (settings) =>
+      Effect.gen(function* () {
+        const { raw } = yield* Cloudflare.DurableObjectState;
+        const relay = gatedCoverageRelay(new BeaconRelay(raw), settings);
+        return {
+          fetch: Effect.flatMap(HttpServerRequest.HttpServerRequest, HttpServerRequest.toWeb).pipe(
+            Effect.flatMap((request) => Effect.promise(() => relay.fetch(request))),
+            Effect.map(HttpServerResponse.fromWeb),
+            // Only the conversion of the request can fail: the beacon class answers every request.
+            Effect.orElseSucceed(() => BAD_REQUEST),
+          ),
+          alarm: () => Effect.promise(() => relay.alarm()),
+        };
+      }),
   ),
 );
 

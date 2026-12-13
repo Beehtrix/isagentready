@@ -165,3 +165,27 @@ export const apiCoverageBeacon = (
           );
         },
       });
+
+/** The two entry points of the relay object of `@fallow-cli/beacon/cloudflare-relay`. */
+type CoverageRelayHandlers = {
+  readonly fetch: (request: Request) => Promise<Response>;
+  readonly alarm: () => Promise<void>;
+};
+
+/** The relay answers this status when it sends nothing more: each isolate stops its beacon. */
+const RELAY_STOPPED_STATUS = 410;
+
+/**
+ * The relay of the current deploy. The relay stores the key and the endpoint of each push. After
+ * a deploy without coverage settings, the relay takes no push and sends no stored batch.
+ */
+export const gatedCoverageRelay = (
+  relay: CoverageRelayHandlers,
+  settings: ApiCoverageSettings | null,
+): CoverageRelayHandlers =>
+  settings === null
+    ? {
+        fetch: () => Promise.resolve(new Response(null, { status: RELAY_STOPPED_STATUS })),
+        alarm: () => Promise.resolve(),
+      }
+    : relay;

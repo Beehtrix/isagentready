@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import type { CloudflareRelayNamespace } from "@fallow-cli/beacon/cloudflare";
+import { FallowCoverageRelay } from "@fallow-cli/beacon/cloudflare-relay";
 import * as Arr from "effect/Array";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -11,6 +12,7 @@ import {
   apiCoverageConfig,
   apiCoverageSettings,
   FALLOW_PROJECT_ID,
+  gatedCoverageRelay,
   hasValidCoverageEnv,
 } from "../src/config/apiCoverage.ts";
 import { workerCoverageBuild } from "../src/config/workerCoverage.ts";
@@ -326,6 +328,67 @@ describe("apiCoverageBeacon", () => {
       yield* drive((context) => beacon?.recordRequest(context));
       beacon?.stop();
       expect(pushes.length).toBe(2);
+    }),
+  );
+});
+
+/** A relay object on memory storage, as the Durable Object runs it. */
+const memoryRelay = (): FallowCoverageRelay => {
+  let alarmAt: number | null = null;
+  return new FallowCoverageRelay({
+    storage: {
+      getAlarm: () => Promise.resolve(alarmAt),
+      setAlarm: (at) => {
+        alarmAt = at;
+        return Promise.resolve();
+      },
+    },
+  });
+};
+
+/** The relay as a Worker namespace for the beacon. */
+const namespaceOf = (relay: {
+  readonly fetch: (request: Request) => Promise<Response>;
+}): CloudflareRelayNamespace => ({
+  idFromName: (name) => name,
+  get: () => ({ fetch: (url, init) => relay.fetch(new Request(url, init)) }),
+});
+
+describe("gatedCoverageRelay", () => {
+  it.live("sends a stored batch only while the deploy has coverage settings", () =>
+    Effect.gen(function* () {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(1_800_000_000_000);
+      const sent: Array<string> = [];
+      vi.stubGlobal("fetch", (input: string): Promise<Response> => {
+        sent.push(String(input));
+        return Promise.resolve(new Response(null, { status: 503 }));
+      });
+      installCounters({ "apps/api/src/sample.ts": 1 });
+      const relay = memoryRelay();
+      const on = gatedCoverageRelay(relay, onSettings);
+      const beacon = apiCoverageBeacon(onSettings, namespaceOf(on));
+      yield* drive((context) => beacon?.flush(context));
+      beacon?.stop();
+      yield* Effect.promise(() => on.alarm());
+      expect(sent.length).toBe(1);
+
+      // A later deploy has no coverage settings. The stored batch is due again, but nothing
+      // goes out, and the relay takes no push.
+      vi.setSystemTime(1_800_003_600_000);
+      const off = gatedCoverageRelay(relay, null);
+      yield* Effect.promise(() => off.alarm());
+      expect(sent.length).toBe(1);
+      const refused = yield* Effect.promise(() =>
+        off.fetch(
+          new Request("https://fallow-coverage-relay/push", { method: "POST", body: "{}" }),
+        ),
+      );
+      expect(refused.status).toBe(410);
+
+      // Without the gate, the relay sends the stored batch at this time.
+      yield* Effect.promise(() => relay.alarm());
+      expect(sent.length).toBe(2);
     }),
   );
 });
