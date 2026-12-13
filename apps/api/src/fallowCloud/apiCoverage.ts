@@ -308,7 +308,11 @@ const diffIstanbul = (
 };
 
 /** A delta and the id that each delivery of it carries. */
-type UnconfirmedDelta = { readonly id: string; readonly delta: DeltaSnapshot };
+type UnconfirmedDelta = {
+  readonly id: string;
+  readonly createdAtMs: number;
+  readonly delta: DeltaSnapshot;
+};
 
 /** Registers a background flush promise with workerd's `ctx.waitUntil`. */
 type ScheduleBackground = (promise: Promise<unknown>) => void;
@@ -376,6 +380,7 @@ export const makeApiCoverage = (
   const deliverDelta = (pending: UnconfirmedDelta, deliver: DeliverCoverage): Effect.Effect<void> =>
     deliver({
       deltaId: pending.id,
+      createdAtMs: pending.createdAtMs,
       commitSha: settings.commitSha,
       functions: pending.delta.functions,
     }).pipe(
@@ -391,13 +396,15 @@ export const makeApiCoverage = (
       ),
     );
 
-  const nextDelta = (rawCoverage: RecordObject): UnconfirmedDelta | null => {
+  const nextDelta = (rawCoverage: RecordObject, nowMs: number): UnconfirmedDelta | null => {
     const delta = diffIstanbul(
       acknowledgedHits,
       acknowledgedZeros,
       extractIstanbulEntries(rawCoverage),
     );
-    return delta.functions.length === 0 ? null : { id: SecureRandom.uuidV4Unsafe(), delta };
+    return delta.functions.length === 0
+      ? null
+      : { id: SecureRandom.uuidV4Unsafe(), createdAtMs: nowMs, delta };
   };
 
   const startFlush = (nowMs: number, deliver: DeliverCoverage): Promise<void> | null => {
@@ -411,7 +418,7 @@ export const makeApiCoverage = (
       }
       return null;
     }
-    const pending = unconfirmed ?? nextDelta(rawCoverage);
+    const pending = unconfirmed ?? nextDelta(rawCoverage, nowMs);
     if (pending === null) {
       return null;
     }

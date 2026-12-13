@@ -811,9 +811,10 @@ describe("makeApiCoverage with the relay", () => {
       const hit = yield* loadModuleAt("apps/api/src/http/relayedRoute.ts");
       hit();
       const database = new DatabaseSync(":memory:");
-      const store = yield* makeRelayStore((query, ...bindings) =>
-        database.prepare(query).all(...bindings),
-      );
+      const store = yield* makeRelayStore({
+        exec: (query, ...bindings) => database.prepare(query).all(...bindings),
+        transaction: (body) => body(),
+      });
       let alarmAt: number | null = null;
       const relay = yield* makeCoverageRelay(
         store,

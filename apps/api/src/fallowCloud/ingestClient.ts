@@ -38,6 +38,8 @@ export type IngestSettings = {
  */
 export type CoverageDelta = {
   readonly deltaId: string;
+  /** When the sender made the delta. The relay drops a delta that is too old to deduplicate. */
+  readonly createdAtMs: number;
   readonly commitSha: string;
   readonly functions: ReadonlyArray<FunctionCoverage>;
 };
@@ -255,10 +257,31 @@ const refusesGzip = (response: HttpClientResponse.HttpClientResponse): Effect.Ef
   );
 };
 
+/** The part of a delta that goes out as one payload; `deltaId` is its `payloadId`. */
+export type PayloadDelta = Pick<CoverageDelta, "deltaId" | "commitSha" | "functions">;
+
+/**
+ * A short fingerprint of the ingest settings (FNV-1a, 64 bits as two 32-bit halves). A stored
+ * stop after HTTP 401 or 403 applies only to the settings with the same fingerprint, so a new
+ * key starts again. The fingerprint does not reveal the key.
+ */
+const fingerprint = (value: string): string => {
+  let low = 0x811c9dc5;
+  let high = 0xcbf29ce4;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = Option.getOrElse(Str.charCodeAt(value, index), () => 0);
+    low = Math.imul(low ^ code, 0x01000193) >>> 0;
+    high = Math.imul(high ^ code, 0x01000193 ^ 0x5bd1e995) >>> 0;
+  }
+  return `${Str.padStart(high.toString(16), 8, "0")}${Str.padStart(low.toString(16), 8, "0")}`;
+};
+
 /** Sends coverage deltas to Fallow Cloud. */
 export type IngestClient = {
+  /** A fingerprint of the endpoint, project and key of this client. */
+  readonly identity: string;
   /** Sends the deltas in one request. A failure is an outcome, never an error. */
-  readonly send: (deltas: ReadonlyArray<CoverageDelta>) => Effect.Effect<SendOutcome>;
+  readonly send: (deltas: ReadonlyArray<PayloadDelta>) => Effect.Effect<SendOutcome>;
 };
 
 /** Optional overrides for tests. */
@@ -292,7 +315,7 @@ export const makeIngestClient = (
       return yield* client.execute(request);
     }).pipe(Effect.orElseSucceed(() => null));
 
-  const send = (deltas: ReadonlyArray<CoverageDelta>): Effect.Effect<SendOutcome> =>
+  const send = (deltas: ReadonlyArray<PayloadDelta>): Effect.Effect<SendOutcome> =>
     Effect.gen(function* () {
       const startedAtMs = yield* Clock.currentTimeMillis;
       // A delta that goes out again keeps its id, so Fallow Cloud can drop the copy.
@@ -335,5 +358,8 @@ export const makeIngestClient = (
       })),
     );
 
-  return { send };
+  return {
+    identity: fingerprint(`${settings.endpoint}\n${settings.projectId}\n${settings.ingestKey}`),
+    send,
+  };
 };

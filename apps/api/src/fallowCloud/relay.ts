@@ -3,20 +3,29 @@
  * sets the alarm when no alarm waits. The alarm sends the merged counters in one request and
  * sets the next alarm when counters still wait. So the relay sends at most one request in each
  * interval, and a 429 answer moves the next alarm to the `Retry-After` time. The pace is in
- * storage, so a restarted object keeps it.
+ * storage, so a restarted object keeps it. A stored stop after HTTP 401 or 403 applies to the
+ * same ingest settings only.
  */
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import type { CoverageDelta, IngestClient } from "./ingestClient.ts";
 import { makePacer, type SendOutcome } from "./pacer.ts";
-import type { RelayStore, SendEnd } from "./relayStore.ts";
+import type { RelayStore, SendEnd, SendLimits } from "./relayStore.ts";
 
 /** The minimum time between two sends of the relay to Fallow Cloud. */
 const SEND_INTERVAL_MS = 30_000;
 
-/** Fallow Cloud takes at most 25,000 function observations in one request. */
-const MAX_FUNCTIONS_PER_SEND = 20_000;
+/**
+ * The limits of one send, below the limits of Fallow Cloud: 25,000 functions in one request,
+ * 10,000 in one payload, 100 payloads in one request, and 5,000,000 bytes before compression.
+ */
+const SEND_LIMITS: SendLimits = {
+  maxFunctions: 20_000,
+  maxFunctionsPerPayload: 5_000,
+  maxPayloads: 50,
+  maxBytes: 4_000_000,
+};
 
 /** The one alarm of the relay object. */
 export type RelayAlarm<R> = {
@@ -43,9 +52,9 @@ export const makeCoverageRelay = <R>(
   client: IngestClient | null,
   alarm: RelayAlarm<R>,
 ): Effect.Effect<CoverageRelay<R>> =>
-  Effect.map(store.loadPace(), (saved) => {
+  Effect.map(store.loadPace(client?.identity ?? ""), (saved) => {
     const pacer = makePacer(SEND_INTERVAL_MS, saved);
-    const savePace = Effect.suspend(() => store.savePace(pacer.state()));
+    const savePace = Effect.suspend(() => store.savePace(client?.identity ?? "", pacer.state()));
 
     const scheduleSend = (replace: boolean): Effect.Effect<void, never, R> =>
       Effect.gen(function* () {
@@ -65,9 +74,7 @@ export const makeCoverageRelay = <R>(
         if (nowMs < pacer.nextSendAt({ respectInterval: true })) {
           return;
         }
-        const deltas = yield* store.begin(MAX_FUNCTIONS_PER_SEND, () =>
-          SecureRandom.uuidV4Unsafe(),
-        );
+        const deltas = yield* store.begin(SEND_LIMITS, () => SecureRandom.uuidV4Unsafe());
         if (deltas.length === 0) {
           return;
         }

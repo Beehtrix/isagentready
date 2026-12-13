@@ -13,7 +13,7 @@ import { gunzipSync } from "node:zlib";
 import { vi } from "vite-plus/test";
 import { type CoverageDelta, makeIngestClient } from "../src/fallowCloud/ingestClient.ts";
 import { makeCoverageRelay, type RelayAlarm } from "../src/fallowCloud/relay.ts";
-import { makeRelayStore, type SqlExec } from "../src/fallowCloud/relayStore.ts";
+import { makeRelayStore, type SqlExec, type SqlPort } from "../src/fallowCloud/relayStore.ts";
 
 const SHA_A = "0123456789abcdef0123456789abcdef01234567";
 const SHA_B = "89abcdef0123456789abcdef0123456789abcdef";
@@ -25,8 +25,13 @@ const SETTINGS = {
 };
 const START = Date.parse("2026-12-13T08:00:00.000Z");
 const ROUTE = "apps/api/src/http/relayRoute.ts";
-/** Fallow Cloud takes at most 25,000 function observations in one request. */
-const INGEST_FUNCTION_CAP = 25_000;
+/** The limits of the Fallow Cloud ingest endpoint. Above one of them, it answers HTTP 413. */
+const RECEIVER = {
+  maxFunctions: 25_000,
+  maxFunctionsPerPayload: 10_000,
+  maxPayloads: 100,
+  maxBytes: 5_000_000,
+};
 /** Durable Object SQLite refuses a string or row above 2 MB. */
 const SQLITE_VALUE_LIMIT = 2_000_000;
 
@@ -105,19 +110,33 @@ let deltas = 0;
 /** A delta with a new id, as an isolate makes it. */
 const delta = (commitSha: string, functions: ReadonlyArray<FunctionCoverage>): CoverageDelta => {
   deltas += 1;
-  return { deltaId: `delta-${deltas}`, commitSha, functions };
+  return { deltaId: `delta-${deltas}`, createdAtMs: START + elapsedMs, commitSha, functions };
 };
 
-/** An in-memory database that refuses a value above the Durable Object SQLite limit. */
-const memoryExec = (): SqlExec => {
+/**
+ * An in-memory database with a transaction, as Durable Object SQLite has. It refuses a value
+ * above the SQLite limit in UTF-8 bytes. `failOn` makes one statement fail, as a full disk or a
+ * too large value does.
+ */
+const memorySql = (failOn: (query: string) => boolean = () => false): SqlPort => {
   const database = new DatabaseSync(":memory:");
-  return (query, ...bindings) => {
+  const exec: SqlExec = (query, ...bindings) => {
     for (const binding of bindings) {
-      expect(typeof binding === "string" ? binding.length : 0).toBeLessThanOrEqual(
+      expect(typeof binding === "string" ? Buffer.byteLength(binding) : 0).toBeLessThanOrEqual(
         SQLITE_VALUE_LIMIT,
       );
     }
+    expect(failOn(query)).toBe(false);
     return database.prepare(query).all(...bindings);
+  };
+  return {
+    exec,
+    transaction: (body) => {
+      database.exec("BEGIN");
+      const exit = Effect.runSync(Effect.exit(Effect.sync(body)));
+      database.exec(exit._tag === "Success" ? "COMMIT" : "ROLLBACK");
+      return Effect.runSync(exit);
+    },
   };
 };
 
@@ -128,7 +147,11 @@ const countRows = (exec: SqlExec, table: string): number =>
  * A relay with an in-memory database and an alarm that the test fires. A second harness on the
  * same database is the same object after a restart: memory is gone, storage and alarm stay.
  */
-const makeHarness = (exec: SqlExec = memoryExec(), alarmAt: { at: number | null } = { at: null }) =>
+const makeHarness = (
+  sql: SqlPort = memorySql(),
+  alarmAt: { at: number | null } = { at: null },
+  settings: typeof SETTINGS = SETTINGS,
+) =>
   Effect.gen(function* () {
     const alarm: RelayAlarm<never> = {
       get: () => Effect.sync(() => alarmAt.at),
@@ -138,8 +161,8 @@ const makeHarness = (exec: SqlExec = memoryExec(), alarmAt: { at: number | null 
         }),
     };
     const relay = yield* makeCoverageRelay(
-      yield* makeRelayStore(exec),
-      makeIngestClient(SETTINGS),
+      yield* makeRelayStore(sql),
+      makeIngestClient(settings),
       alarm,
     );
     /** Fires the alarm when it is due, as Cloudflare does: the alarm is gone during the handler. */
@@ -151,7 +174,19 @@ const makeHarness = (exec: SqlExec = memoryExec(), alarmAt: { at: number | null 
       alarmAt.at = null;
       return Effect.as(relay.alarm(), true);
     });
-    return { relay, fireDueAlarm, alarmAt: () => alarmAt.at, exec, alarmState: alarmAt };
+    return { relay, fireDueAlarm, alarmAt: () => alarmAt.at, sql, alarmState: alarmAt };
+  });
+
+/** Fires each due alarm until no alarm waits, one send interval apart. */
+const drain = (harness: {
+  readonly fireDueAlarm: Effect.Effect<boolean>;
+  readonly alarmAt: () => number | null;
+}) =>
+  Effect.gen(function* () {
+    while (harness.alarmAt() !== null) {
+      yield* harness.fireDueAlarm;
+      advance(30_000);
+    }
   });
 
 let elapsedMs = 0;
@@ -337,7 +372,7 @@ describe("CoverageRelay send loop", () => {
 
         // The object restarts with an empty queue: only storage keeps the time of the last send.
         advance(1_000);
-        const restarted = yield* makeHarness(first.exec, first.alarmState);
+        const restarted = yield* makeHarness(first.sql, first.alarmState);
         yield* restarted.relay.push(delta(SHA_A, [called("counted", 2)]));
         expect(restarted.alarmAt()).toBe(START + 30_000);
         expect(yield* restarted.fireDueAlarm).toBe(false);
@@ -353,13 +388,16 @@ describe("CoverageRelay send loop", () => {
     withClock(
       Effect.gen(function* () {
         const bodies = stubIngest();
-        const exec = memoryExec();
-        const first = yield* makeRelayStore(exec);
+        const sql = memorySql();
+        const first = yield* makeRelayStore(sql);
         yield* first.push(delta(SHA_A, [called("counted", 3)]), START);
         // The object restarts during the request: Fallow Cloud can have the payload already.
-        const lost = yield* first.begin(20_000, () => "payload-before-restart");
+        const lost = yield* first.begin(
+          { ...RECEIVER, maxFunctions: 20_000 },
+          () => "payload-before-restart",
+        );
 
-        const restarted = yield* makeHarness(exec, { at: START });
+        const restarted = yield* makeHarness(sql, { at: START });
         yield* restarted.relay.push(delta(SHA_A, [called("counted", 2)]));
         expect(yield* restarted.fireDueAlarm).toBe(true);
         expect(payloadIdsOf(bodies[0])).toEqual(Arr.map(lost, (sent) => sent.deltaId));
@@ -387,38 +425,88 @@ describe("CoverageRelay send loop", () => {
     ),
   );
 
-  it.live("keeps each request below the function cap of the ingest endpoint", () =>
+  it.live.each([
+    {
+      name: "two deltas of one commit above the payload limit together",
+      deltas: (): ReadonlyArray<CoverageDelta> => [
+        delta(
+          SHA_A,
+          Arr.map(Arr.range(1, 5_100), (n) => unhit(`a${n}`)),
+        ),
+        delta(
+          SHA_A,
+          Arr.map(Arr.range(1, 5_100), (n) => unhit(`b${n}`)),
+        ),
+      ],
+    },
+    {
+      name: "five commits above the function limit together",
+      deltas: (): ReadonlyArray<CoverageDelta> =>
+        Arr.map(Arr.range(1, 5), (c) =>
+          delta(
+            Str.repeat(String(c), 40),
+            Arr.map(Arr.range(1, 5_100), (n) => unhit(`fn${n}`)),
+          ),
+        ),
+    },
+    {
+      name: "four commits with long paths above the byte limit together",
+      deltas: (): ReadonlyArray<CoverageDelta> =>
+        Arr.map(Arr.range(1, 4), (c) =>
+          delta(
+            Str.repeat(String(c), 40),
+            Arr.map(Arr.range(1, 5_000), (n) =>
+              unhit(`fn${n}`, `apps/api/src/http/${Str.repeat("deep/", 60)}route.ts`),
+            ),
+          ),
+        ),
+    },
+    {
+      name: "101 commits above the payload count limit together",
+      deltas: (): ReadonlyArray<CoverageDelta> =>
+        Arr.map(Arr.range(1, 101), (c) =>
+          delta(Str.padStart(String(c), 40, "0"), [called("counted", 1)]),
+        ),
+    },
+  ])("keeps each request within the receiver limits: $name", ({ deltas: make }) =>
     withClock(
       Effect.gen(function* () {
-        // A real endpoint refuses a request above the cap with HTTP 413.
-        const bodies: Array<string> = [];
+        const accepted: Array<number> = [];
+        let refused = 0;
         vi.stubGlobal("fetch", (_input: string | URL, init: RequestInit): Promise<Response> => {
-          const bytes = Buffer.from(init.body instanceof Uint8Array ? init.body : "");
-          const body = gunzipSync(bytes).toString();
-          bodies.push(body);
-          return Promise.resolve(
-            new Response(null, {
-              status: functionCountOf(body) > INGEST_FUNCTION_CAP ? 413 : 202,
-            }),
+          const raw = Buffer.from(
+            init.body instanceof Uint8Array
+              ? init.body
+              : typeof init.body === "string"
+                ? init.body
+                : "",
           );
+          const gzip = new Headers(init.headers).get("content-encoding") === "gzip";
+          const body = gzip ? gunzipSync(raw) : raw;
+          const text = body.toString();
+          const payloads = payloadList(text);
+          const tooLarge =
+            body.length > RECEIVER.maxBytes ||
+            payloads.length > RECEIVER.maxPayloads ||
+            functionCountOf(text) > RECEIVER.maxFunctions ||
+            Arr.some(payloads, (p) => functionList(p).length > RECEIVER.maxFunctionsPerPayload);
+          if (tooLarge) {
+            refused += 1;
+          } else {
+            accepted.push(functionCountOf(text));
+          }
+          return Promise.resolve(new Response(null, { status: tooLarge ? 413 : 202 }));
         });
-        const { relay, fireDueAlarm } = yield* makeHarness();
-
-        // Five commits of 5,100 functions wait, for example after a budget pause across deploys.
-        const commits = Arr.map(Arr.range(1, 5), (n) => Str.repeat(String(n), 40));
-        for (const commitSha of commits) {
-          yield* relay.push(
-            delta(
-              commitSha,
-              Arr.map(Arr.range(1, 5_100), (n) => unhit(`fn${n}`)),
-            ),
-          );
+        const harness = yield* makeHarness();
+        const all = make();
+        for (const each of all) {
+          yield* harness.relay.push(each);
         }
-        expect(yield* fireDueAlarm).toBe(true);
-        advance(30_000);
-        expect(yield* fireDueAlarm).toBe(true);
-
-        expect(Arr.map(bodies, functionCountOf)).toEqual([20_000, 5_500]);
+        yield* drain(harness);
+        expect(refused).toBe(0);
+        expect(Arr.reduce(accepted, 0, (sum, n) => sum + n)).toBe(
+          Arr.reduce(all, 0, (sum, each) => sum + each.functions.length),
+        );
       }),
     ),
   );
@@ -427,40 +515,140 @@ describe("CoverageRelay send loop", () => {
     withClock(
       Effect.gen(function* () {
         const bodies = stubIngest();
-        const { relay, fireDueAlarm } = yield* makeHarness();
+        const harness = yield* makeHarness();
         const longPath = `apps/api/src/http/${Str.repeat("nested/", 22)}route.ts`;
 
-        yield* relay.push(
+        yield* harness.relay.push(
           delta(
             SHA_A,
             Arr.map(Arr.range(1, 6_000), (n) => unhit(`fn${n}`, longPath)),
           ),
         );
-        expect(yield* fireDueAlarm).toBe(true);
-        expect(functionCountOf(bodies[0])).toBe(6_000);
+        yield* drain(harness);
+        expect(Arr.reduce(bodies, 0, (sum, body) => sum + functionCountOf(body))).toBe(6_000);
       }),
     ),
+  );
+
+  it.live("leaves no part of a delta when one of its statements fails", () =>
+    withClock(
+      Effect.gen(function* () {
+        const bodies = stubIngest();
+        let pushes = 0;
+        // The second chunk statement fails once, as SQLite does for a too large value.
+        const sql = memorySql((query) => {
+          if (!Str.includes("json_each")(query)) {
+            return false;
+          }
+          pushes += 1;
+          return pushes === 2;
+        });
+        const harness = yield* makeHarness(sql);
+        // Long names make three JSON chunks of at most 500,000 bytes.
+        const large = delta(
+          SHA_A,
+          Arr.map(Arr.range(1, 3_000), (n) => called(`${Str.repeat("x", 400)}${n}`, 1)),
+        );
+
+        expect((yield* Effect.exit(harness.relay.push(large)))._tag).toBe("Failure");
+        expect(countRows(sql.exec, "coverage_pending")).toBe(0);
+        expect(countRows(sql.exec, "coverage_pushed")).toBe(0);
+        yield* harness.relay.push(large);
+        yield* drain(harness);
+        expect(Arr.reduce(bodies, 0, (sum, body) => sum + functionCountOf(body))).toBe(3_000);
+      }),
+    ),
+  );
+
+  it.live("writes multibyte paths in parts below the SQLite value limit in bytes", () =>
+    withClock(
+      Effect.gen(function* () {
+        const bodies = stubIngest();
+        const harness = yield* makeHarness();
+        // Paths of 1,000 and names of 400 three-byte characters, within the caps of the isolate:
+        // 250 of them pass the 2 MB SQLite limit in one JSON value.
+        const multibytePath = `apps/api/src/http/${Str.repeat("\u20ac", 1_000)}.ts`;
+        yield* harness.relay.push(
+          delta(
+            SHA_A,
+            Arr.map(Arr.range(1, 2_000), (n) =>
+              unhit(`${Str.repeat("\u20ac", 400)}${n}`, multibytePath),
+            ),
+          ),
+        );
+        yield* drain(harness);
+        expect(Arr.reduce(bodies, 0, (sum, body) => sum + functionCountOf(body))).toBe(2_000);
+      }),
+    ),
+  );
+
+  it.live("drops a delta that is older than the record of its id", () =>
+    withClock(
+      Effect.gen(function* () {
+        const bodies = stubIngest();
+        const { relay, fireDueAlarm } = yield* makeHarness();
+        const first = delta(SHA_A, [called("counted", 4)]);
+        yield* relay.push(first);
+        expect(yield* fireDueAlarm).toBe(true);
+
+        // An isolate sends the delta again much later, after the relay pruned old records.
+        advance(2 * 24 * 60 * 60 * 1_000 + 1);
+        yield* relay.push(delta(SHA_A, [called("other", 1)]));
+        expect(yield* fireDueAlarm).toBe(true);
+        yield* relay.push(first);
+        advance(30_000);
+        expect(yield* fireDueAlarm).toBe(false);
+        expect(payloadsOf(bodies[1])).toEqual([["0123:other:called:1"]]);
+        expect(bodies.length).toBe(2);
+      }),
+    ),
+  );
+
+  it.live("prunes old records through an index", () =>
+    Effect.gen(function* () {
+      const sql = memorySql();
+      yield* makeRelayStore(sql);
+      for (const query of [
+        "DELETE FROM coverage_pushed WHERE pushed_at < 1",
+        "DELETE FROM coverage_sent_zero WHERE sent_at < 1",
+      ]) {
+        const plan = sql.exec(`EXPLAIN QUERY PLAN ${query}`);
+        expect(Arr.map(plan, (row) => String(Reflect.get(row, "detail")))).toEqual([
+          expect.stringContaining("USING INDEX"),
+        ]);
+      }
+    }),
   );
 
   it.live("stops after HTTP 401: it stores no new delta and tells the isolate to stop", () =>
     withClock(
       Effect.gen(function* () {
         const bodies = stubIngest([() => new Response(null, { status: 401 })]);
-        const { relay, fireDueAlarm, alarmAt, exec } = yield* makeHarness();
+        const { relay, fireDueAlarm, alarmAt, sql } = yield* makeHarness();
 
         yield* relay.push(delta(SHA_A, [called("counted", 1)]));
         expect(yield* fireDueAlarm).toBe(true);
-        const pending = countRows(exec, "coverage_pending");
+        const pending = countRows(sql.exec, "coverage_pending");
         expect(yield* relay.push(delta(SHA_A, [called("other", 1)]))).toBe(false);
-        expect(countRows(exec, "coverage_pending")).toBe(pending);
+        expect(countRows(sql.exec, "coverage_pending")).toBe(pending);
         expect(alarmAt()).toBeNull();
 
-        // A restart keeps the stop.
-        const restarted = yield* makeHarness(exec);
+        // A restart with the same key keeps the stop.
+        const restarted = yield* makeHarness(sql);
         expect(yield* restarted.relay.push(delta(SHA_A, [called("other", 1)]))).toBe(false);
         advance(60_000);
         expect(yield* fireDueAlarm).toBe(false);
         expect(bodies.length).toBe(1);
+
+        // A deploy with a new key starts again.
+        const rotated = yield* makeHarness(
+          sql,
+          { at: null },
+          { ...SETTINGS, ingestKey: "fallow_srv_k1_relay-test-value-2" },
+        );
+        expect(yield* rotated.relay.push(delta(SHA_A, [called("other", 1)]))).toBe(true);
+        expect(yield* rotated.fireDueAlarm).toBe(true);
+        expect(bodies.length).toBe(2);
       }),
     ),
   );
@@ -508,7 +696,11 @@ describe("makeIngestClient", () => {
     Effect.gen(function* () {
       const bodies = stubIngest();
       yield* makeIngestClient(SETTINGS).send([
-        { deltaId: "fixed-id", commitSha: SHA_A, functions: [called("counted", 1)] },
+        {
+          deltaId: "fixed-id",
+          commitSha: SHA_A,
+          functions: [called("counted", 1)],
+        },
       ]);
       expect(payloadIdsOf(bodies[0])).toEqual(["fixed-id"]);
     }),

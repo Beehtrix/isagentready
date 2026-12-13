@@ -37,10 +37,11 @@ export const CoverageRelayLive = CoverageRelay.make(
     Effect.orElseSucceed(readApiCoverageSettings, () => null),
     (settings) =>
       Effect.gen(function* () {
-        const { storage } = yield* Cloudflare.DurableObjectState;
-        const store = yield* makeRelayStore((query, ...bindings) =>
-          storage.sql.raw.exec(query, ...bindings).toArray(),
-        );
+        const { storage, raw } = yield* Cloudflare.DurableObjectState;
+        const store = yield* makeRelayStore({
+          exec: (query, ...bindings) => storage.sql.raw.exec(query, ...bindings).toArray(),
+          transaction: (body) => raw.storage.transactionSync(body),
+        });
         const relay = yield* makeCoverageRelay(
           store,
           settings === null ? null : makeIngestClient(settings),
