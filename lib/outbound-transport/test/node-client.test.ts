@@ -663,24 +663,48 @@ describe("the Node client on a local TCP server", () => {
       );
       const client = makeNodeHttpClient();
 
-      const yieldOnceBeforeRegistration = (onYield: () => void): Scheduler.Scheduler => {
+      const runFork = Effect.runForkWith(yield* Effect.context<never>());
+      const yieldOnceBeforeRegistration = (
+        onYield: () => Effect.Effect<void>,
+      ): { readonly scheduler: Scheduler.Scheduler; readonly didYield: () => boolean } => {
         const base = new Scheduler.MixedScheduler("async");
         let yielded = false;
+        let delayNextTask = false;
         return {
-          executionMode: "async",
-          shouldYield: (fiber) => {
-            if (!yielded && fiber.currentOpCount === 2) {
-              yielded = true;
-              onYield();
-              return true;
-            }
-            return base.shouldYield(fiber);
+          didYield: () => yielded,
+          scheduler: {
+            executionMode: "async",
+            shouldYield: (fiber) => {
+              if (!yielded && fiber.currentOpCount === 1) {
+                yielded = true;
+                delayNextTask = true;
+                return true;
+              }
+              return base.shouldYield(fiber);
+            },
+            makeDispatcher: () => {
+              const dispatcher = base.makeDispatcher();
+              return {
+                scheduleTask: (task, priority) => {
+                  if (delayNextTask) {
+                    delayNextTask = false;
+                    runFork(
+                      onYield().pipe(
+                        Effect.andThen(Effect.sleep(30)),
+                        Effect.andThen(Effect.sync(() => dispatcher.scheduleTask(task, priority))),
+                      ),
+                    );
+                    return;
+                  }
+                  dispatcher.scheduleTask(task, priority);
+                },
+                flush: () => dispatcher.flush(),
+              };
+            },
           },
-          makeDispatcher: () => base.makeDispatcher(),
         };
       };
 
-      const runFork = Effect.runForkWith(yield* Effect.context<never>());
       const dataConnection = yield* client.open({
         scheme: "http",
         address: loopbackHost,
@@ -694,15 +718,15 @@ describe("the Node client on a local TCP server", () => {
         body: null,
         exchange: { request: 3, attempt: 0 },
       });
-      const dataEvents = yield* dataConnection.recv(500).pipe(
-        Effect.provideService(
-          Scheduler.Scheduler,
-          yieldOnceBeforeRegistration(() => {
-            runFork(Deferred.succeed(releaseResponse, undefined));
-          }),
-        ),
+      const dataYield = yieldOnceBeforeRegistration(() =>
+        Effect.asVoid(Deferred.succeed(releaseResponse, undefined)),
       );
+      const dataFiber = yield* Effect.forkChild(dataConnection.recv(500)).pipe(
+        Effect.provideService(Scheduler.Scheduler, dataYield.scheduler),
+      );
+      const dataEvents = yield* Fiber.join(dataFiber);
       yield* dataConnection.close;
+      expect(dataYield.didYield()).toBe(true);
       expect(Arr.map(dataEvents, (event) => event.type)).toEqual([
         "status",
         "headers",
@@ -729,15 +753,12 @@ describe("the Node client on a local TCP server", () => {
         body: null,
         exchange: { request: 4, attempt: 0 },
       });
-      const closeError = yield* closeConnection.recv(500).pipe(
-        Effect.provideService(
-          Scheduler.Scheduler,
-          yieldOnceBeforeRegistration(() => {
-            runFork(closeConnection.close);
-          }),
-        ),
-        Effect.flip,
+      const closeYield = yieldOnceBeforeRegistration(() => closeConnection.close);
+      const closeFiber = yield* Effect.forkChild(closeConnection.recv(500).pipe(Effect.flip)).pipe(
+        Effect.provideService(Scheduler.Scheduler, closeYield.scheduler),
       );
+      const closeError = yield* Fiber.join(closeFiber);
+      expect(closeYield.didYield()).toBe(true);
       expect(closeError.reason).toEqual(new PosixReason({ name: "closed" }));
     }),
   );
