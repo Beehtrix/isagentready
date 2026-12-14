@@ -258,21 +258,95 @@ const writeAll = (socket: Socket, bytes: Uint8Array): Effect.Effect<void, HttpCl
     });
   });
 
+const maxTimerMillis = 2_147_483_647;
+
 type ReadResume = (effect: Effect.Effect<ReadonlyArray<ResponseEvent>, HttpClientError>) => void;
+
+interface ReadWaiter {
+  readonly resume: ReadResume;
+  readonly deadline: number;
+  settled: boolean;
+}
 
 /** The read side of one connection: socket events become reads of a passive socket. */
 const makeConnection = ({ socket, state }: OpenSocket, method: string): Connection => {
   const decoder = makeHttp1Decoder(method);
-  const waiters: Array<ReadResume> = [];
+  const waiters: Array<ReadWaiter> = [];
   let destroyed = false;
   let draining = false;
+  let armed = false;
+
+  const takeExpiredWaiters = (now: number): Array<ReadWaiter> => {
+    const expired: Array<ReadWaiter> = [];
+    let writeIndex = 0;
+    for (const waiter of waiters) {
+      if (waiter.deadline <= now) {
+        expired.push(waiter);
+      } else {
+        waiters[writeIndex] = waiter;
+        writeIndex += 1;
+      }
+    }
+    waiters.length = writeIndex;
+    return expired;
+  };
+
+  const settleExpired = (expired: ReadonlyArray<ReadWaiter>): void => {
+    for (const waiter of expired) settleWaiter(waiter, Effect.fail(timeoutError("recv")));
+  };
+
+  const armTimeout = (now: number): void => {
+    if (destroyed || waiters.length === 0) {
+      if (armed) {
+        armed = false;
+        socket.setTimeout(0);
+      }
+      return;
+    }
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const waiter of waiters) {
+      if (waiter.deadline < earliest) earliest = waiter.deadline;
+    }
+    if (!Number.isFinite(earliest)) {
+      if (armed) {
+        armed = false;
+        socket.setTimeout(0);
+      }
+      return;
+    }
+    const remaining = Math.max(1, Math.ceil(earliest - now));
+    armed = true;
+    socket.setTimeout(Math.min(remaining, maxTimerMillis));
+  };
+
+  const settleWaiter = (
+    waiter: ReadWaiter,
+    effect: Effect.Effect<ReadonlyArray<ResponseEvent>, HttpClientError>,
+  ): void => {
+    if (waiter.settled) return;
+    waiter.settled = true;
+    waiter.resume(effect);
+  };
+
+  const onSocketTimeout = (): void => {
+    armed = false;
+    const now = performance.now();
+    const expired = takeExpiredWaiters(now);
+    armTimeout(now);
+    settleExpired(expired);
+  };
 
   const destroySocket = (): void => {
     if (destroyed) return;
     destroyed = true;
     state.ended = true;
     state.notify = undefined;
+    if (armed) {
+      armed = false;
+      socket.setTimeout(0);
+    }
     socket.removeListener("readable", onSocketEvent);
+    socket.removeListener("timeout", onSocketTimeout);
     socket.destroy();
     onSocketEvent();
   };
@@ -329,59 +403,68 @@ const makeConnection = ({ socket, state }: OpenSocket, method: string): Connecti
   };
 
   const onSocketEvent = (): void => {
-    if (draining) return;
+    if (draining || waiters.length === 0) return;
     draining = true;
+    const now = performance.now();
+    const expired = takeExpiredWaiters(now);
+    const settled: Array<{
+      readonly waiter: ReadWaiter;
+      readonly effect: Effect.Effect<ReadonlyArray<ResponseEvent>, HttpClientError>;
+    }> = [];
     while (waiters.length > 0) {
       const next = readOnce();
       if (next === undefined) break;
-      const resume = waiters.shift();
-      resume?.(next);
+      const waiter = waiters.shift();
+      if (waiter !== undefined) settled.push({ waiter, effect: next });
     }
     draining = false;
+    armTimeout(now);
+    settleExpired(expired);
+    for (const item of settled) settleWaiter(item.waiter, item.effect);
   };
 
   state.notify = onSocketEvent;
   socket.on("readable", onSocketEvent);
+  socket.on("timeout", onSocketTimeout);
 
-  /** Waits for the next socket event that gives a read result. */
-  const waitForRead: Effect.Effect<ReadonlyArray<ResponseEvent>, HttpClientError> = Effect.callback<
-    ReadonlyArray<ResponseEvent>,
-    HttpClientError
-  >((resume) => {
-    if (
-      decoder.closed() ||
-      socket.readableLength > 0 ||
-      state.failure !== undefined ||
-      state.ended ||
-      socket.readableEnded ||
-      socket.destroyed
-    ) {
+  /** Waits for the next socket event that gives a read result, or fails on timeout. */
+  const waitForRead = (
+    timeoutMillis: number,
+  ): Effect.Effect<ReadonlyArray<ResponseEvent>, HttpClientError> =>
+    Effect.callback<ReadonlyArray<ResponseEvent>, HttpClientError>((resume) => {
       const ready = readOnce();
       if (ready !== undefined) {
         resume(ready);
         return;
       }
-    }
-    waiters.push(resume);
-    return Effect.sync(() => {
-      const index = waiters.indexOf(resume);
-      if (index !== -1) waiters.splice(index, 1);
+      if (timeoutMillis <= 0 || Number.isNaN(timeoutMillis)) {
+        resume(Effect.fail(timeoutError("recv")));
+        return;
+      }
+      const now = performance.now();
+      const expired = takeExpiredWaiters(now);
+      const deadline = Number.isFinite(timeoutMillis)
+        ? now + timeoutMillis
+        : Number.POSITIVE_INFINITY;
+      const waiter: ReadWaiter = { resume, deadline, settled: false };
+      waiters.push(waiter);
+      armTimeout(now);
+      settleExpired(expired);
+      return Effect.sync(() => {
+        waiter.settled = true;
+        const index = waiters.indexOf(waiter);
+        if (index !== -1) waiters.splice(index, 1);
+        const cancelNow = performance.now();
+        const cancelExpired = takeExpiredWaiters(cancelNow);
+        armTimeout(cancelNow);
+        settleExpired(cancelExpired);
+      });
     });
-  });
 
   const recv = (
     timeoutMillis: number,
   ): Effect.Effect<ReadonlyArray<ResponseEvent>, HttpClientError> =>
-    Effect.suspend(
-      () =>
-        readOnce() ??
-        waitForRead.pipe(
-          Effect.timeoutOrElse({
-            duration: timeoutMillis,
-            orElse: () => Effect.fail(timeoutError("recv")),
-          }),
-        ),
-    );
+    Effect.suspend(() => readOnce() ?? waitForRead(timeoutMillis));
 
   return { recv, close: Effect.sync(destroySocket) };
 };
