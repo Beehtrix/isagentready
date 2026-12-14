@@ -11,6 +11,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Scheduler from "effect/Scheduler";
 import * as Str from "effect/String";
 import { Socket } from "node:net";
 import { bytesText } from "../src/Bytes.ts";
@@ -605,6 +606,245 @@ describe("the Node client on a local TCP server", () => {
         "data",
         "done",
       ]);
+    }),
+  );
+
+  it.live("fails immediately on non-positive recv timeout and cleans up interrupted waiters", () =>
+    Effect.gen(function* () {
+      const releaseResponse = yield* Deferred.make<void>();
+      const server = yield* tcpServer((socket) =>
+        Effect.gen(function* () {
+          yield* readRequest(socket);
+          yield* Deferred.await(releaseResponse);
+          yield* write(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }),
+      );
+      const client = makeNodeHttpClient();
+      const connection = yield* client.open({
+        scheme: "http",
+        address: loopbackHost,
+        family: "inet",
+        port: server.port,
+        hostname: "stream.test",
+        connectTimeoutMillis: 500,
+        method: "GET",
+        path: "/timeout-edge",
+        headers: [["host", `stream.test:${server.port}`]],
+        body: null,
+        exchange: { request: 2, attempt: 0 },
+      });
+
+      const zeroError = yield* connection.recv(0).pipe(Effect.flip);
+      expect(zeroError.reason).toEqual(new PosixReason({ name: "timeout" }));
+
+      const negativeError = yield* connection.recv(-10).pipe(Effect.flip);
+      expect(negativeError.reason).toEqual(new PosixReason({ name: "timeout" }));
+
+      const interruptedFiber = yield* Effect.forkChild(connection.recv(60_000));
+      yield* Effect.sleep(20);
+      yield* Fiber.interrupt(interruptedFiber);
+
+      yield* Deferred.succeed(releaseResponse, undefined);
+      const events = yield* connection.recv(1_000);
+      yield* connection.close;
+      expect(Arr.map(events, (event) => event.type)).toEqual(["status", "headers", "data", "done"]);
+    }),
+  );
+
+  it.live("handles data arrival and close during a fiber yield before recv registration", () =>
+    Effect.gen(function* () {
+      const releaseResponse = yield* Deferred.make<void>();
+      const server = yield* tcpServer((socket) =>
+        Effect.gen(function* () {
+          yield* readRequest(socket);
+          yield* Deferred.await(releaseResponse);
+          yield* write(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }),
+      );
+      const client = makeNodeHttpClient();
+
+      const runFork = Effect.runForkWith(yield* Effect.context<never>());
+      const yieldOnceBeforeRegistration = (
+        onYield: () => Effect.Effect<void>,
+      ): { readonly scheduler: Scheduler.Scheduler; readonly didYield: () => boolean } => {
+        const base = new Scheduler.MixedScheduler("async");
+        let yielded = false;
+        let delayNextTask = false;
+        return {
+          didYield: () => yielded,
+          scheduler: {
+            executionMode: "async",
+            shouldYield: (fiber) => {
+              if (!yielded && fiber.currentOpCount === 1) {
+                yielded = true;
+                delayNextTask = true;
+                return true;
+              }
+              return base.shouldYield(fiber);
+            },
+            makeDispatcher: () => {
+              const dispatcher = base.makeDispatcher();
+              return {
+                scheduleTask: (task, priority) => {
+                  if (delayNextTask) {
+                    delayNextTask = false;
+                    runFork(
+                      onYield().pipe(
+                        Effect.andThen(Effect.sleep(30)),
+                        Effect.andThen(Effect.sync(() => dispatcher.scheduleTask(task, priority))),
+                      ),
+                    );
+                    return;
+                  }
+                  dispatcher.scheduleTask(task, priority);
+                },
+                flush: () => dispatcher.flush(),
+              };
+            },
+          },
+        };
+      };
+
+      const dataConnection = yield* client.open({
+        scheme: "http",
+        address: loopbackHost,
+        family: "inet",
+        port: server.port,
+        hostname: "stream.test",
+        connectTimeoutMillis: 500,
+        method: "GET",
+        path: "/yield-data",
+        headers: [["host", `stream.test:${server.port}`]],
+        body: null,
+        exchange: { request: 3, attempt: 0 },
+      });
+      const dataYield = yieldOnceBeforeRegistration(() =>
+        Effect.asVoid(Deferred.succeed(releaseResponse, undefined)),
+      );
+      const dataFiber = yield* Effect.forkChild(dataConnection.recv(500)).pipe(
+        Effect.provideService(Scheduler.Scheduler, dataYield.scheduler),
+      );
+      const dataEvents = yield* Fiber.join(dataFiber);
+      yield* dataConnection.close;
+      expect(dataYield.didYield()).toBe(true);
+      expect(Arr.map(dataEvents, (event) => event.type)).toEqual([
+        "status",
+        "headers",
+        "data",
+        "done",
+      ]);
+
+      const closeServer = yield* tcpServer((socket) =>
+        Effect.gen(function* () {
+          yield* readRequest(socket);
+          yield* Effect.sleep(500);
+        }),
+      );
+      const closeConnection = yield* client.open({
+        scheme: "http",
+        address: loopbackHost,
+        family: "inet",
+        port: closeServer.port,
+        hostname: "stream.test",
+        connectTimeoutMillis: 500,
+        method: "GET",
+        path: "/yield-close",
+        headers: [["host", `stream.test:${closeServer.port}`]],
+        body: null,
+        exchange: { request: 4, attempt: 0 },
+      });
+      const closeYield = yieldOnceBeforeRegistration(() => closeConnection.close);
+      const closeFiber = yield* Effect.forkChild(closeConnection.recv(500).pipe(Effect.flip)).pipe(
+        Effect.provideService(Scheduler.Scheduler, closeYield.scheduler),
+      );
+      const closeError = yield* Fiber.join(closeFiber);
+      expect(closeYield.didYield()).toBe(true);
+      expect(closeError.reason).toEqual(new PosixReason({ name: "closed" }));
+    }),
+  );
+
+  it.live("expires an overdue waiter before rearming or dispatching to a newer waiter", () =>
+    Effect.gen(function* () {
+      const releaseResponse = yield* Deferred.make<void>();
+      const server = yield* tcpServer((socket) =>
+        Effect.gen(function* () {
+          yield* readRequest(socket);
+          yield* Deferred.await(releaseResponse);
+          yield* write(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }),
+      );
+      const client = makeNodeHttpClient();
+      const connection = yield* client.open({
+        scheme: "http",
+        address: loopbackHost,
+        family: "inet",
+        port: server.port,
+        hostname: "stream.test",
+        connectTimeoutMillis: 500,
+        method: "GET",
+        path: "/overdue-waiter",
+        headers: [["host", `stream.test:${server.port}`]],
+        body: null,
+        exchange: { request: 5, attempt: 0 },
+      });
+
+      const firstFiber = yield* Effect.forkChild(connection.recv(25).pipe(Effect.flip));
+      yield* Effect.sleep(5);
+      const stallUntil = performance.now() + 50;
+      while (performance.now() < stallUntil) {
+        // Intentional synchronous stall to simulate event-loop lag.
+      }
+
+      const secondFiber = yield* Effect.forkChild(connection.recv(1_000));
+      yield* Deferred.succeed(releaseResponse, undefined);
+
+      const firstError = yield* Fiber.join(firstFiber);
+      const secondEvents = yield* Fiber.join(secondFiber);
+      yield* connection.close;
+      expect(firstError.reason).toEqual(new PosixReason({ name: "timeout" }));
+      expect(Arr.map(secondEvents, (event) => event.type)).toEqual([
+        "status",
+        "headers",
+        "data",
+        "done",
+      ]);
+    }),
+  );
+
+  it.live("caps large finite recv timeouts to the 32-bit socket timer limit", () =>
+    Effect.gen(function* () {
+      const releaseResponse = yield* Deferred.make<void>();
+      const server = yield* tcpServer((socket) =>
+        Effect.gen(function* () {
+          yield* readRequest(socket);
+          yield* Deferred.await(releaseResponse);
+          yield* write(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }),
+      );
+      const client = makeNodeHttpClient();
+      const connection = yield* client.open({
+        scheme: "http",
+        address: loopbackHost,
+        family: "inet",
+        port: server.port,
+        hostname: "stream.test",
+        connectTimeoutMillis: 500,
+        method: "GET",
+        path: "/large-timeout",
+        headers: [["host", `stream.test:${server.port}`]],
+        body: null,
+        exchange: { request: 6, attempt: 0 },
+      });
+      const setTimeoutSpy = vi.spyOn(Socket.prototype, "setTimeout");
+      const recvFiber = yield* Effect.forkChild(connection.recv(2_147_483_648));
+      yield* Effect.sleep(20);
+      yield* Deferred.succeed(releaseResponse, undefined);
+      const events = yield* Fiber.join(recvFiber);
+      yield* connection.close;
+      const armedValues = Arr.map(setTimeoutSpy.mock.calls, ([millis]) => millis);
+      setTimeoutSpy.mockRestore();
+      expect(armedValues).toContain(2_147_483_647);
+      expect(Arr.map(events, (event) => event.type)).toEqual(["status", "headers", "data", "done"]);
     }),
   );
 });
