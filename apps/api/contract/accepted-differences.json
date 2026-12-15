@@ -1,13 +1,28 @@
 [
   {
-    "difference": "components > schemas > MonitoringClaimResponse > properties > management_token > writeOnly > deleted",
-    "value": true,
-    "reason": "The claim response returns the management token, so the produced document must not mark it writeOnly. A writeOnly property is only reachable from the request side, and oasdiff reported it as such (#205). The Phoenix baseline keeps the flag."
+    "difference": "paths > /api/v1/monitoring/sites > operations > POST > responses > 201 > management_token > writeOnly",
+    "value": { "from": true, "to": false },
+    "reason": "The site claim response returns management_token, so the produced document does not mark it writeOnly (#205). The Phoenix baseline keeps the flag."
   },
   {
-    "difference": "components > schemas > MonitoringVerifyResponse > properties > webhook_secret > writeOnly > deleted",
-    "value": true,
-    "reason": "The verify response returns the webhook secret. Same reason as management_token above (#205)."
+    "difference": "paths > /api/v1/monitoring/sites/{site_id}/channels > operations > POST > responses > 201 > webhook_secret > writeOnly",
+    "value": { "from": true, "to": false },
+    "reason": "The channel create response returns webhook_secret, so the produced document does not mark it writeOnly (#205). The Phoenix baseline keeps the flag."
+  },
+  {
+    "difference": "paths > /api/v1/monitoring/sites/{site_id}/channels/{channel_id}/rotate-secret > operations > POST > responses > 200 > webhook_secret > writeOnly",
+    "value": { "from": true, "to": false },
+    "reason": "The secret rotation response returns webhook_secret, so the produced document does not mark it writeOnly (#205). The Phoenix baseline keeps the flag."
+  },
+  {
+    "difference": "components > schemas > MonitoringChannelResponse > webhook_secret > writeOnly",
+    "value": { "from": true, "to": false },
+    "reason": "MonitoringChannelResponse returns webhook_secret, so the produced document does not mark it writeOnly (#205). The Phoenix baseline keeps the flag."
+  },
+  {
+    "difference": "components > schemas > MonitoringClaimResponse > management_token > writeOnly",
+    "value": { "from": true, "to": false },
+    "reason": "MonitoringClaimResponse returns management_token, so the produced document does not mark it writeOnly (#205). The Phoenix baseline keeps the flag."
   },
   {
     "difference": "paths > added",
