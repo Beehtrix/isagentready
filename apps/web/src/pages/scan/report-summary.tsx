@@ -187,8 +187,8 @@ export type Headline = {
 
 /** The text under the grade scale: the next grade and its lowest score, or the top grade. */
 const nextGradeText = (report: PageReport, score: number): string => {
-  const next = [...report.grade_bands]
-    .sort((left, right) => left.min_score - right.min_score)
+  const next = report.grade_bands
+    .toSorted((left, right) => left.min_score - right.min_score)
     .find((band) => band.min_score > score);
   return next === undefined
     ? m.web_highest_grade_9e62bd26()
