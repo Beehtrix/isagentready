@@ -168,8 +168,8 @@ export const knownDifferences: ReadonlyArray<KnownDifference> = [
       "Inline code wraps anywhere: a long URL or path without a break opportunity made the page wider than a phone (`inline-code-wrap.test.tsx`).",
     phoenix: (html) =>
       html.replaceAll(
-        'class="bg-base-content/8 px-1.5 py-0.5 rounded text-[0.875em]"',
-        'class="bg-base-content/8 px-1.5 py-0.5 rounded text-[0.875em] wrap-anywhere"',
+        "bg-base-content/8 px-1.5 py-0.5 rounded text-[0.875em]",
+        "bg-base-content/8 px-1.5 py-0.5 rounded text-[0.875em] wrap-anywhere",
       ),
   },
   {
