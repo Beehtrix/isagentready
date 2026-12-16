@@ -26,6 +26,26 @@ const monoFontUrl = `url(data:font/woff2;base64,${readFileSync(
 
 const monoFontPattern = /url\([^)]*JetBrainsMono[^)]*\)/g;
 
+const entities: Readonly<Record<string, string>> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+};
+
+/** Decodes the character references in MDX text, as the MDX compiler does. */
+const decodeEntities = (text: string): string =>
+  text.replaceAll(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (reference: string, name: string) => {
+    if (name.startsWith("#x") || name.startsWith("#X")) {
+      return String.fromCodePoint(Number.parseInt(name.slice(2), 16));
+    }
+    if (name.startsWith("#")) {
+      return String.fromCodePoint(Number.parseInt(name.slice(1), 10));
+    }
+    return entities[name.toLowerCase()] ?? reference;
+  });
+
 /** The text of each `<InlineCode>` element in the blog posts, without the MDX escapes. */
 const blogTokens = (): ReadonlyArray<string> => {
   const files = readdirSync(blogDir, { withFileTypes: true })
@@ -37,7 +57,7 @@ const blogTokens = (): ReadonlyArray<string> => {
     );
   const tokens = files.flatMap((file) =>
     [...readFileSync(file, "utf8").matchAll(/<InlineCode>([^<]*)<\/InlineCode>/g)].map((match) =>
-      (match[1] ?? "").replaceAll(/\\(.)/g, "$1"),
+      decodeEntities((match[1] ?? "").replaceAll(/\\(.)/g, "$1")),
     ),
   );
   return [...new Set(tokens)];
@@ -79,23 +99,37 @@ describe("inline code", () => {
     await page.setContent(
       `<!doctype html><html data-theme="light"><head><style>${css}</style></head><body><article class="content-reading px-4">${markup}</article></body></html>`,
     );
-    const result = await page.evaluate(async () => {
+    const result = await page.evaluate(async (synthetic) => {
       const faces = await document.fonts.load('14px "JetBrains Mono"', "cdn.example");
-      if (faces.length === 0) {
-        return { font: "missing" };
-      }
+      const codes = [...document.querySelectorAll("code")];
       const width = document.documentElement.clientWidth;
       return {
+        fontLoaded: faces.length > 0,
+        fonts: [...new Set(codes.map((code) => getComputedStyle(code).fontFamily.split(",")[0]))],
+        hidden: codes
+          .filter((code) => code.getClientRects().length === 0)
+          .map((code) => code.textContent),
+        syntheticLines: codes.find((code) => code.textContent === synthetic)?.getClientRects()
+          .length,
         overflow: document.documentElement.scrollWidth - width,
-        outside: [...document.querySelectorAll("code")]
+        outside: codes
           .filter((code) => {
             const column = code.closest("p")?.getBoundingClientRect().right ?? width;
             return [...code.getClientRects()].some((line) => line.right > column + 0.5);
           })
           .map((code) => code.textContent),
       };
+    }, longToken);
+    expect(result).toEqual({
+      fontLoaded: true,
+      fonts: ['"JetBrains Mono"'],
+      hidden: [],
+      syntheticLines: expect.any(Number),
+      overflow: 0,
+      outside: [],
     });
-    expect(result).toEqual({ overflow: 0, outside: [] });
+    // The synthetic token is wider than the column, so it must break over more than one line.
+    expect(result.syntheticLines).toBeGreaterThan(1);
     await page.close();
   });
 });
