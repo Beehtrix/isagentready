@@ -54,9 +54,18 @@ export const ProseList = ({
   </Tag>
 );
 
-/** An inline code snippet. */
+/**
+ * An inline code snippet. A URL or a path has few break opportunities, so `wrap-anywhere` breaks
+ * a token that is wider than the line. The padding stays on the outer ends of the token only: the
+ * line breaker does not count a padding that `box-decoration-clone` repeats on each line.
+ */
 export const InlineCode = ({ className, children }: ProseProps): ReactElement => (
-  <code className={cx("bg-base-content/8 px-1.5 py-0.5 rounded text-[0.875em]", className)}>
+  <code
+    className={cx(
+      "bg-base-content/8 px-1.5 py-0.5 rounded text-[0.875em] wrap-anywhere",
+      className,
+    )}
+  >
     {children}
   </code>
 );
